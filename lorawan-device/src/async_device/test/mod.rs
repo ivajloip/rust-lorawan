@@ -448,7 +448,8 @@ fn set_datarate_requires_adr_disabled() {
 fn set_datarate_rejects_unsupported_datarate() {
     let (_, _, mut device) = util::session_with_region(EU868::new_eu868().into());
     device.set_adr(false);
-    assert_eq!(device.set_datarate(DR::_7), Err(SetDatarateError::UnsupportedDataRate));
+    // DR12 is RFU in the EU868 table.
+    assert_eq!(device.set_datarate(DR::_12), Err(SetDatarateError::UnsupportedDataRate));
 }
 
 #[test]
@@ -469,6 +470,16 @@ fn set_datarate_accepts_supported_datarate() {
     device.set_adr(false);
     assert_eq!(device.set_datarate(DR::_5), Ok(()));
     assert_eq!(device.get_datarate(), DR::_5);
+    // DR6 (LoRa SF7/250k) is defined by the EU868 table, but the test
+    // radio is LoRa-only and certifies to the highest set it satisfies
+    // (DR0..=DR5), so DR6 is rejected.
+    assert_eq!(device.set_datarate(DR::_6), Err(SetDatarateError::UnsupportedDataRate));
+    // DR7 (FSK) and DR8 (LR-FHSS) are defined by the EU868 table, but the
+    // test radio implements LoRa only, so the MAC rejects them.
+    assert_eq!(device.set_datarate(DR::_7), Err(SetDatarateError::UnsupportedDataRate));
+    assert_eq!(device.set_datarate(DR::_8), Err(SetDatarateError::UnsupportedDataRate));
+    // DR12 is RFU in the EU868 table.
+    assert_eq!(device.set_datarate(DR::_12), Err(SetDatarateError::UnsupportedDataRate));
 }
 
 /// Frame `0xFFFF_FFFE` is not the final counter value: it must still honor

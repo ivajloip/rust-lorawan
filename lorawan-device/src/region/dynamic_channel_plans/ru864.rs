@@ -3,8 +3,6 @@
 /// RU864-870 end-devices SHALL support one of the two following data rate options:
 /// 1. DR0 to DR5 (minimum set supported for certification)
 /// 2. DR0 to DR7
-///
-/// Current status: DR0..DR5 (minimum set is supported)
 use super::*;
 
 const MAX_EIRP: u8 = 16;
@@ -89,10 +87,10 @@ pub(crate) const DATARATES: [Option<Datarate>; NUM_DATARATES as usize] = [
     Some(Datarate::lora(SpreadingFactor::_8, Bandwidth::_125KHz, 250, 250)),
     // DR5
     Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_125KHz, 250, 250)),
-    // TODO: DR6: SF7 250 kHz, disabled as in EU868
-    None,
-    // TODO: DR7: FSK: 50 kbps
-    None,
+    // DR6
+    Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_250KHz, 250, 250)),
+    // DR7: FSK 50 kbps
+    Some(Datarate::fsk(250)),
     // DR8..DR14: RFU
     None,
     None,

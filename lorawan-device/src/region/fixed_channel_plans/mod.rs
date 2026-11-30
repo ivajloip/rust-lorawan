@@ -8,7 +8,7 @@ use join_channels::JoinChannels;
 /// Whether the given datarate uses the wideband (64..71) channel set of the
 /// fixed channel plans: the 500 kHz LoRa datarates and LR-FHSS, which hops
 /// the whole TX band.
-fn is_wideband(datarate: &Datarate) -> bool {
+pub(crate) fn is_wideband(datarate: &Datarate) -> bool {
     match datarate.modulation {
         Modulation::LoRa(BaseBandModulationParams { bw, .. }) => {
             matches!(bw, Bandwidth::_500KHz)

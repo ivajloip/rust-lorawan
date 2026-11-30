@@ -1,4 +1,5 @@
 use super::{Bandwidth, Datarate, NUM_DATARATES, SpreadingFactor};
+use lora_modulation::LrFhssCodingRate;
 
 pub(crate) const DATARATES: [Option<Datarate>; NUM_DATARATES as usize] = [
     // DR0
@@ -11,10 +12,10 @@ pub(crate) const DATARATES: [Option<Datarate>; NUM_DATARATES as usize] = [
     Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_125KHz, 250, 250)),
     // DR4
     Some(Datarate::lora(SpreadingFactor::_8, Bandwidth::_500KHz, 250, 250)),
-    // TODO: DR5: LR-FHSS CR1/3: 1.523 MHz BW
-    None,
-    // TODO: DR6: LR-FHSS CR2/3: 1.523 MHz BW
-    None,
+    // DR5: LR-FHSS CR1/3, 1.523 MHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_1_3, 58)),
+    // DR6: LR-FHSS CR2/3, 1.523 MHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_2_3, 133)),
     // DR7: RFU
     None,
     // DR8

@@ -8,7 +8,7 @@ use lorawan::types::DataRateRange;
     feature = "region-as923-3",
     feature = "region-as923-4"
 ))]
-mod as923;
+pub(crate) mod as923;
 #[cfg(feature = "region-eu433")]
 pub(crate) mod eu433;
 #[cfg(feature = "region-eu868")]
