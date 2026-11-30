@@ -14,9 +14,9 @@ pub(crate) mod eu433;
 #[cfg(feature = "region-eu868")]
 pub(crate) mod eu868;
 #[cfg(feature = "region-in865")]
-mod in865;
+pub(crate) mod in865;
 #[cfg(feature = "region-ru864")]
-mod ru864;
+pub(crate) mod ru864;
 
 #[cfg(feature = "region-as923-1")]
 pub(crate) use as923::AS923_1;

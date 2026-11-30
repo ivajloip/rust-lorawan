@@ -19,9 +19,9 @@ fn is_wideband(datarate: &Datarate) -> bool {
 }
 
 #[cfg(feature = "region-au915")]
-mod au915;
+pub(crate) mod au915;
 #[cfg(feature = "region-us915")]
-mod us915;
+pub(crate) mod us915;
 
 #[cfg(feature = "region-au915")]
 pub use au915::AU915;

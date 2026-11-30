@@ -24,12 +24,21 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
     }
 }
 
+/// IN865 data rate options (RP002-1.0.3):
+/// - DR0-DR5 (minimum)
+/// - DR0-DR7, where DR6 is RFU
+pub(crate) const SUPPORTED_SETS: [u16; 2] = [0x003F, 0x00BF];
+
 impl ChannelRegion for IN865Region {
     const DEFAULT_RX2_FREQ: u32 = 866_550_000;
     const MAX_RX1_DR_OFFSET: u8 = 7;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn supported_sets() -> &'static [u16] {
+        &SUPPORTED_SETS
     }
 
     fn tx_power_adjust(pw: u8) -> Option<u8> {

@@ -26,12 +26,22 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
     }
 }
 
+/// EU868 data rate options (RP002-1.0.3):
+/// - DR0-DR5 (minimum)
+/// - DR0-DR7
+/// - DR0-DR11 (all)
+pub(crate) const SUPPORTED_SETS: [u16; 3] = [0x003F, 0x00FF, 0x0FFF];
+
 impl ChannelRegion for EU868Region {
     const DEFAULT_RX2_FREQ: u32 = 869_525_000;
     const MAX_RX1_DR_OFFSET: u8 = 5;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn supported_sets() -> &'static [u16] {
+        &SUPPORTED_SETS
     }
 
     fn tx_power_adjust(pw: u8) -> Option<u8> {
