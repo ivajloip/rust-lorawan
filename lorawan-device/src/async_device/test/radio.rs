@@ -1,5 +1,6 @@
 use super::*;
 use crate::async_device::radio::{PhyRxTx, RxConfig, RxStatus};
+use crate::radio::ModulationSupport;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -70,6 +71,9 @@ impl PhyRxTx for TestRadio {
     const MAX_RADIO_POWER: u8 = 26;
 
     const ANTENNA_GAIN: i8 = 0;
+
+    // The test radio emulates LoRa only.
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
 
     async fn tx(&mut self, config: TxConfig, buffer: &[u8]) -> Result<u32, Self::PhyError> {
         let length = buffer.len();
