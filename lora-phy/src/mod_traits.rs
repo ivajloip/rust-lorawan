@@ -1,4 +1,6 @@
 use embedded_hal_async::delay::DelayNs;
+#[cfg(feature = "lorawan-radio")]
+use lorawan_device::async_device::radio::ModulationSupport;
 
 use crate::mod_params::*;
 
@@ -32,10 +34,18 @@ pub enum IrqState {
     CadDetected,
 }
 
-/// Functions implemented for a specific kind of LoRa chip, called internally by the outward facing
-/// LoRa physical layer API
+/// Functions implemented for a specific kind of LoRa chip, called internally
+/// by the outward facing LoRa physical layer API
 #[allow(async_fn_in_trait)]
 pub trait RadioKind {
+    /// Modulations this radio implementation can transmit and receive.
+    ///
+    /// Advertises which modulations driver implements.
+    ///
+    /// Defaults to LoRa only.
+    #[cfg(feature = "lorawan-radio")]
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
+
     /// Minimum preamble-detection window, in symbols, for a single receive.
     ///
     /// LoRaWAN receive-window timing adds this many symbols beyond the

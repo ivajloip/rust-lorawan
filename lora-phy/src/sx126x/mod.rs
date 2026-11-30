@@ -12,6 +12,8 @@ use crate::mod_params::*;
 use crate::mod_traits::IrqState;
 use crate::{InterfaceVariant, RadioKind, SpiInterface};
 use lora_modulation::BaseBandModulationParams;
+#[cfg(feature = "lorawan-radio")]
+use lorawan_device::async_device::radio::ModulationSupport;
 mod variant;
 pub use variant::*;
 
@@ -230,6 +232,10 @@ where
     // The sx126x keeps its configuration across a warm-start sleep, so the
     // stack can use the low-current retention sleep between receive windows.
     const SUPPORTS_WARM_START: bool = true;
+
+    // TODO: chip also supports GFSK and LR-FHSS.
+    #[cfg(feature = "lorawan-radio")]
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
 
     const MAX_SINGLE_RX_SYMBOLS: u16 = SX126X_MAX_LORA_SYMB_NUM_TIMEOUT as u16;
 
