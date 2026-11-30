@@ -6,7 +6,7 @@ use super::{DelayNs, LoRa, RxMode};
 
 use lorawan_device::async_device::{
     RxWindowTiming, Timings,
-    radio::{PhyRxTx, RxConfig, RxMode as LorawanRxMode, RxQuality, RxStatus, TxConfig},
+    radio::{ModulationSupport, PhyRxTx, RxConfig, RxMode as LorawanRxMode, RxQuality, RxStatus, TxConfig},
 };
 
 const DEFAULT_RX_WINDOW_LEAD_TIME: u32 = 50;
@@ -140,6 +140,9 @@ where
     const ANTENNA_GAIN: i8 = G;
 
     const MAX_RADIO_POWER: u8 = P;
+
+    // Advertise which modulations radio actually supports.
+    const MODULATION_SUPPORT: ModulationSupport = RK::MODULATION_SUPPORT;
 
     async fn tx(&mut self, config: TxConfig, buffer: &[u8]) -> Result<u32, Self::PhyError> {
         let bb = lora_modulation(&config.rf)?;

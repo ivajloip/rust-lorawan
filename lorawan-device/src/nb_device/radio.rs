@@ -40,6 +40,13 @@ pub trait PhyRxTx {
     /// the value of maximum power will be used as an upper bound.
     const MAX_RADIO_POWER: u8;
 
+    /// Advertise modulations this radio can transmit and receive.
+    ///
+    /// MAC uses this to restrict which region datarates are usable.
+    ///
+    /// Defaults to LoRa only, overriden by radio.
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
+
     fn get_mut_radio(&mut self) -> &mut Self;
 
     // we require mutability so we may decrypt in place

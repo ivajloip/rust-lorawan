@@ -39,6 +39,13 @@ pub trait PhyRxTx: Sized {
     /// the value of maximum power will be used as an upper bound.
     const MAX_RADIO_POWER: u8;
 
+    /// Advertise modulations this radio can transmit and receive.
+    ///
+    /// The MAC uses this to restrict which region datarates are usable.
+    ///
+    /// Defaults to LoRa only, overriden by radio.
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
+
     /// Transmit data buffer with the given transceiver configuration. The returned future
     /// should only complete once data have been transmitted.
     async fn tx(&mut self, config: TxConfig, buf: &[u8]) -> Result<u32, Self::PhyError>;
