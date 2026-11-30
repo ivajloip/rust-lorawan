@@ -18,12 +18,21 @@ pub(crate) type AS923_4 = DynamicChannelPlan<AS923Region<917_300_000, 5900000>>;
 #[allow(clippy::upper_case_acronyms)]
 pub struct AS923Region<const DEFAULT_RX2: u32, const O: u32>;
 
+/// AS923 data rate options (RP002-1.0.3):
+/// - DR0-DR5 (minimum)
+/// - DR0-DR7
+pub(crate) const SUPPORTED_SETS: [u16; 2] = [0x003F, 0x00FF];
+
 impl<const DEFAULT_RX2: u32, const OFFSET: u32> ChannelRegion for AS923Region<DEFAULT_RX2, OFFSET> {
     const DEFAULT_RX2_FREQ: u32 = DEFAULT_RX2;
     const MAX_RX1_DR_OFFSET: u8 = 7;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn supported_sets() -> &'static [u16] {
+        &SUPPORTED_SETS
     }
 
     fn tx_power_adjust(pw: u8) -> Option<u8> {

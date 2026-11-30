@@ -1,4 +1,5 @@
 //! LoRaWAN device region definitions (eg: EU868, US915, etc).
+use crate::radio::ModulationSupport;
 use lora_modulation::{
     Bandwidth, BaseBandModulationParams, CodingRate, LrFhssCodingRate, Modulation, SpreadingFactor,
 };
@@ -105,6 +106,66 @@ pub(crate) trait ChannelRegion {
     const DEFAULT_RX2_FREQ: u32;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize];
+
+    /// The sets of datarates an end-device may implement, with minimum
+    /// certification set first. Bit *n* of a set is DR*n*.
+    // Test-only consumer until a device user or the DUT queries it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn supported_sets() -> &'static [u16];
+
+    /// Which of the region's supported sets the given radio support
+    /// satisfies. Returns a mask: bit *i* is set when every DR of set
+    /// *i* is defined in the region table and its modulation is in the
+    /// support set.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn satisfied_sets(support: ModulationSupport) -> u8 {
+        let mut effective: u16 = 0;
+        for (i, dr) in Self::datarates().iter().enumerate() {
+            if let Some(dr) = dr
+                && support.supports(dr.modulation)
+            {
+                effective |= 1 << i;
+            }
+        }
+        let mut out: u8 = 0;
+        for (i, set) in Self::supported_sets().iter().enumerate() {
+            if set & !effective == 0 {
+                out |= 1 << i;
+            }
+        }
+        out
+    }
+
+    /// The datarates the device is certified for with the given radio
+    /// support: bit *n* is DR*n*. A datarate the radio can do but that
+    /// lies above the highest satisfied set is not usable.
+    ///
+    /// With `rx` the receive capability is used: LR-FHSS is uplink-only,
+    /// so it is never receivable.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn certified_datarates(support: ModulationSupport, rx: bool) -> u16 {
+        let mut effective: u16 = 0;
+        for (i, dr) in Self::datarates().iter().enumerate() {
+            let Some(dr) = dr else { continue };
+            let ok = if rx {
+                support.supports_rx(dr.modulation)
+            } else {
+                support.supports(dr.modulation)
+            };
+            if ok {
+                effective |= 1 << i;
+            }
+        }
+        // The sets are nested, so the union of the satisfied sets is the
+        // highest one: the device's certified datarate set.
+        let mut out: u16 = 0;
+        for set in Self::supported_sets() {
+            if set & !effective == 0 {
+                out |= set;
+            }
+        }
+        out
+    }
 
     fn get_max_payload_length(datarate: DR, repeater_compatible: bool, dwell_time: bool) -> u8 {
         let Some(Some(dr)) = Self::datarates().get(datarate as usize) else {
@@ -788,6 +849,43 @@ mod tests {
     fn as923_join_datarate_is_dr2() {
         let r = Configuration::new(Region::AS923_1);
         assert_eq!(r.get_join_datarate(), DR::_2);
+    }
+
+    // Data rate options, checked against the radio's modulation support:
+    // bit *i* of the result is set when every DR of supported set
+    // *i* is defined in the region table and supported by the radio.
+    #[test]
+    #[cfg(feature = "region-eu868")]
+    fn eu868_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::eu868::EU868Region;
+        // TODO: Plug in the FSK and LR-FHSS datarates
+        assert_eq!(EU868Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+    }
+
+    #[test]
+    #[cfg(feature = "region-in865")]
+    fn in865_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::in865::IN865Region;
+        // DR6 is RFU in the IN865 table: LoRa only covers the minimum set.
+        assert_eq!(IN865Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+    }
+
+    #[test]
+    #[cfg(feature = "region-us915")]
+    fn us915_satisfied_sets() {
+        use crate::region::fixed_channel_plans::us915::US915Region;
+        // DR7 is RFU in the US915 table: LoRa only (DR0-DR4, DR8-DR13)
+        // covers the minimum set.
+        assert_eq!(US915Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+    }
+
+    #[test]
+    #[cfg(feature = "region-au915")]
+    fn au915_satisfied_sets() {
+        use crate::region::fixed_channel_plans::au915::AU915Region;
+        // DR7 is a defined (FHSS) datarate in AU915: LoRa only (DR0-DR6,
+        // DR8-DR13) covers the minimum set.
+        assert_eq!(AU915Region::satisfied_sets(ModulationSupport::LORA), 0b001);
     }
 
     #[test]

@@ -59,12 +59,21 @@ impl Default for US915 {
 #[derive(Default, Clone)]
 pub(crate) struct US915Region;
 
+/// US915 data rate options (RP002-1.0.3):
+/// - DR0-DR4 and DR8-DR13 (minimum)
+/// - DR0-DR13 (all), where DR7 is RFU
+pub(crate) const SUPPORTED_SETS: [u16; 2] = [0x3F1F, 0x3F7F];
+
 impl ChannelRegion for US915Region {
     const DEFAULT_RX2_FREQ: u32 = 923_300_000;
     const MAX_RX1_DR_OFFSET: u8 = 3;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn supported_sets() -> &'static [u16] {
+        &SUPPORTED_SETS
     }
     fn tx_power_adjust(pw: u8) -> Option<u8> {
         // Note: FCC regulation requires hopping over at least 50 channels when using
