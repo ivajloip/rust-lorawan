@@ -2,6 +2,7 @@
 //! Manages state internally while providing client with transmit and receive frequencies, while writing to and
 //! decrypting from send and receive buffers.
 
+use crate::radio::ModulationSupport;
 use crate::{
     AppSKey, DeviceHandler, Downlink, NwkSKey, SetDatarateError,
     nvm::PersistentIdentity,
@@ -161,6 +162,8 @@ pub(crate) struct Mac {
     pub configuration: Configuration,
     pub region: region::Configuration,
     board_eirp: BoardEirp,
+    /// Modulations supported by radio
+    modulation_support: ModulationSupport,
     state: State,
     /// Whether the last prepared uplink dropped non-empty application data.
     payload_dropped: bool,
@@ -211,11 +214,17 @@ pub struct SendData<'a> {
 pub(crate) type Result<T = ()> = core::result::Result<T, Error>;
 
 impl Mac {
-    pub(crate) fn new(region: region::Configuration, max_power: u8, antenna_gain: i8) -> Self {
+    pub(crate) fn new(
+        region: region::Configuration,
+        max_power: u8,
+        antenna_gain: i8,
+        modulation_support: ModulationSupport,
+    ) -> Self {
         let configuration = Configuration::default_for_region(&region);
         Self {
             board_eirp: BoardEirp { max_power, antenna_gain },
             region,
+            modulation_support,
             state: State::Unjoined,
             payload_dropped: false,
             identity: None,
@@ -427,7 +436,10 @@ impl Mac {
         if self.configuration.adr_enabled {
             return Err(SetDatarateError::AdrEnabled);
         }
-        if self.region.get_datarate(datarate as u8).is_none() {
+        let supported = self.region.certified_datarates(self.modulation_support, false)
+            & (1u16 << datarate as u8)
+            != 0;
+        if !supported {
             return Err(SetDatarateError::UnsupportedDataRate);
         }
         let channel_mask = self.region.channel_mask_get();
@@ -505,6 +517,7 @@ impl Mac {
                 snr,
                 false,
                 handler,
+                self.modulation_support,
             ),
             State::Otaa(otaa) => {
                 if let Some(session) = otaa.handle_rx::<N>(
@@ -512,6 +525,7 @@ impl Mac {
                     &mut self.configuration,
                     self.identity.as_mut(),
                     buf,
+                    self.modulation_support,
                 ) {
                     self.state = State::Joined(session);
                     Response::JoinSuccess
@@ -606,6 +620,7 @@ impl Mac {
                 snr,
                 true,
                 handler,
+                self.modulation_support,
             ),
             State::Otaa(_) => return Err(Error::NotJoined),
             State::Unjoined => return Err(Error::NotJoined),
@@ -617,9 +632,11 @@ impl Mac {
 
     pub(crate) fn rx2_complete(&mut self) -> Response {
         match &mut self.state {
-            State::Joined(session) => {
-                session.rx2_complete(&mut self.configuration, &mut self.region)
-            }
+            State::Joined(session) => session.rx2_complete(
+                &mut self.configuration,
+                &mut self.region,
+                self.modulation_support,
+            ),
             State::Otaa(otaa) => otaa.rx2_complete(),
             State::Unjoined => Response::NoUpdate,
         }

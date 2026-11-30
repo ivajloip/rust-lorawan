@@ -268,7 +268,7 @@ where
         rng: G,
         session: Option<Session>,
     ) -> Self {
-        let mut mac = Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN);
+        let mut mac = Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN, R::MODULATION_SUPPORT);
         if let Some(session) = session {
             mac.set_session(session);
         }
@@ -332,7 +332,7 @@ where
         rng: G,
         mut store: S,
     ) -> Result<Self, S::Error> {
-        let mut mac = Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN);
+        let mut mac = Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN, R::MODULATION_SUPPORT);
         reload_identity(&mut store, &mut mac).await?;
         Ok(Self {
             handler,

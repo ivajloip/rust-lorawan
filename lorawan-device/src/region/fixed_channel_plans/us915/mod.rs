@@ -44,6 +44,10 @@ impl US915 {
     pub fn get_max_payload_length(datarate: DR, repeater_compatible: bool, dwell_time: bool) -> u8 {
         US915Region::get_max_payload_length(datarate, repeater_compatible, dwell_time)
     }
+
+    pub fn certified_datarates(support: ModulationSupport, rx: bool) -> u16 {
+        US915Region::certified_datarates(support, rx)
+    }
 }
 
 fn us915_default_freq(f: u32) -> bool {

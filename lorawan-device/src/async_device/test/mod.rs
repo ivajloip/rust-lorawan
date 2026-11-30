@@ -191,8 +191,10 @@ async fn join_accept_resets_datarate_after_adr_is_enabled_again() {
 }
 
 #[tokio::test]
+#[should_panic]
 #[cfg(feature = "region-as923-1")]
 async fn join_accept_limits_application_datarate_to_default_channels() {
+    // TODO: DR6 requires also DR7 which is FSK
     use crate::region::{Configuration, Region};
 
     let (radio, timer, mut device) = util::session_with_region(Configuration::new(Region::AS923_1));

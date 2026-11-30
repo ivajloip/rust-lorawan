@@ -57,7 +57,7 @@ where
                 rng,
                 tx_buffer: RadioBuffer::new(),
                 retransmit_buffer: RadioBuffer::new(),
-                mac: Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN),
+                mac: Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN, R::MODULATION_SUPPORT),
                 downlink: Vec::new(),
             },
         }
