@@ -847,7 +847,6 @@ mod tests {
     use crate::region;
     use crate::{AppSKey, Downlink, NwkSKey};
     use core::num::NonZeroU8;
-    use lora_modulation::BaseBandModulationParams;
     use lorawan::creator::{DataFrame, Payload};
     use lorawan::default_crypto::DefaultCrypto;
     use lorawan::maccommandcreator::LinkADRAnsCreator;
@@ -894,8 +893,9 @@ mod tests {
         let (tx_config, _, _) =
             mac.join_otaa(&mut rand::rngs::OsRng, credentials, &mut buf).unwrap();
 
-        assert_eq!(tx_config.rf.bb.sf, lora_modulation::SpreadingFactor::_10);
-        assert_eq!(tx_config.rf.bb.bw, lora_modulation::Bandwidth::_125KHz);
+        let bb = tx_config.rf.modulation.lora().unwrap();
+        assert_eq!(bb.sf, lora_modulation::SpreadingFactor::_10);
+        assert_eq!(bb.bw, lora_modulation::Bandwidth::_125KHz);
     }
 
     /// Feed an encrypted downlink with the given FOpts (and a data payload on
@@ -918,15 +918,8 @@ mod tests {
         rx.extend_from_slice(packet).unwrap();
 
         let dr = mac.region.get_datarate(5).unwrap();
-        let rf_config = RfConfig {
-            frequency: 868_100_000,
-            bb: BaseBandModulationParams::new(
-                dr.spreading_factor,
-                dr.bandwidth,
-                mac.region.get_coding_rate(),
-            ),
-            max_payload_len: 255,
-        };
+        let rf_config =
+            RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
         let mut dl: heapless::Vec<Downlink, 1> = heapless::Vec::new();
         mac.handle_rx::<256, 1>(&mut rx, &mut dl, 10, &rf_config, &())
     }
@@ -968,15 +961,8 @@ mod tests {
         rx.extend_from_slice(packet).unwrap();
 
         let dr = mac.region.get_datarate(5).unwrap();
-        let rf_config = RfConfig {
-            frequency: 868_100_000,
-            bb: BaseBandModulationParams::new(
-                dr.spreading_factor,
-                dr.bandwidth,
-                mac.region.get_coding_rate(),
-            ),
-            max_payload_len: 255,
-        };
+        let rf_config =
+            RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
         let mut dl: heapless::Vec<Downlink, 1> = heapless::Vec::new();
         mac.handle_rx::<256, 1>(&mut rx, &mut dl, 10, &rf_config, &())
     }
@@ -1534,7 +1520,7 @@ mod tests {
         // retransmission hops to another channel at the same data rate, and
         // its RX1 window follows the new channel
         assert_ne!(first.rf.frequency, second.rf.frequency);
-        assert_eq!(first.rf.bb, second.rf.bb);
+        assert_eq!(first.rf.modulation, second.rf.modulation);
         assert_ne!(first_windows.rx1.frequency, second_windows.rx1.frequency);
     }
 

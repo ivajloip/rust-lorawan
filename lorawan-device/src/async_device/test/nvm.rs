@@ -284,7 +284,6 @@ async fn port_disable_persists_before_the_reset_event() {
     use crate::mac::{DeviceEvent, Response};
     use crate::radio::RfConfig;
     use core::num::NonZeroU8;
-    use lora_modulation::BaseBandModulationParams;
     use lorawan::creator::{DataFrame, Payload};
     use lorawan::parser::DataFrameType;
 
@@ -322,15 +321,8 @@ async fn port_disable_persists_before_the_reset_event() {
     device.radio_buffer.clear();
     device.radio_buffer.extend_from_slice(&buf[..len]).unwrap();
     let dr = device.mac.region.get_datarate(8).unwrap();
-    let rf_config = RfConfig {
-        frequency: 923_300_000,
-        bb: BaseBandModulationParams::new(
-            dr.spreading_factor,
-            dr.bandwidth,
-            device.mac.region.get_coding_rate(),
-        ),
-        max_payload_len: 255,
-    };
+    let rf_config =
+        RfConfig { frequency: 923_300_000, modulation: dr.modulation, max_payload_len: 255 };
     let response = device.mac.handle_rx::<512, 4>(
         &mut device.radio_buffer,
         &mut device.downlink,

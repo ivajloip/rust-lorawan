@@ -1,5 +1,7 @@
 //! LoRaWAN device region definitions (eg: EU868, US915, etc).
-use lora_modulation::{Bandwidth, BaseBandModulationParams, CodingRate, SpreadingFactor};
+use lora_modulation::{
+    Bandwidth, BaseBandModulationParams, CodingRate, LrFhssCodingRate, Modulation, SpreadingFactor,
+};
 use lorawan::{
     parser::CfList,
     types::{ChannelMask, DataRateRange},
@@ -238,14 +240,47 @@ impl State {
     }
 }
 
-/// This datarate type is used internally for defining [`Bandwidth`]/[`SpreadingFactor`] per
+/// This datarate type is used internally for defining the modulation and payload limits per
 /// region.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Datarate {
-    pub(crate) bandwidth: Bandwidth,
-    pub(crate) spreading_factor: SpreadingFactor,
+    pub(crate) modulation: Modulation,
     pub(crate) max_mac_payload_size: u8,
     max_mac_payload_size_with_dwell_time: u8,
+}
+
+impl Datarate {
+    /// LoRa datarate. All LoRaWAN LoRa datarates use 4/5 coding rate.
+    pub(crate) const fn lora(
+        sf: SpreadingFactor,
+        bw: Bandwidth,
+        max_mac_payload_size: u8,
+        max_mac_payload_size_with_dwell_time: u8,
+    ) -> Self {
+        Self {
+            modulation: Modulation::LoRa(BaseBandModulationParams::new(sf, bw, CodingRate::_4_5)),
+            max_mac_payload_size,
+            max_mac_payload_size_with_dwell_time,
+        }
+    }
+
+    /// FSK datarate. LoRaWAN uses single fixed FSK profile.
+    pub(crate) const fn fsk(max_mac_payload_size: u8) -> Self {
+        Self {
+            modulation: Modulation::Fsk,
+            max_mac_payload_size,
+            max_mac_payload_size_with_dwell_time: max_mac_payload_size,
+        }
+    }
+
+    /// LR-FHSS datarate
+    pub(crate) const fn lr_fhss(coding_rate: LrFhssCodingRate, max_mac_payload_size: u8) -> Self {
+        Self {
+            modulation: Modulation::LrFhss(coding_rate),
+            max_mac_payload_size,
+            max_mac_payload_size_with_dwell_time: max_mac_payload_size,
+        }
+    }
 }
 
 /// The result of TX channel selection. Carries the DR actually used for the uplink (which may
@@ -447,11 +482,7 @@ impl Configuration {
             pw: self.check_tx_power(0).unwrap().unwrap() as i8,
             rf: RfConfig {
                 frequency: tx_channel.frequency,
-                bb: BaseBandModulationParams::new(
-                    tx_channel.datarate.spreading_factor,
-                    tx_channel.datarate.bandwidth,
-                    self.get_coding_rate(),
-                ),
+                modulation: tx_channel.datarate.modulation,
                 max_payload_len: tx_channel.datarate.max_mac_payload_size,
             },
         };
@@ -561,10 +592,6 @@ impl Configuration {
 
     pub(crate) fn get_join_datarate(&self) -> DR {
         region_dispatch!(self, get_join_datarate)
-    }
-
-    pub(crate) fn get_coding_rate(&self) -> CodingRate {
-        region_dispatch!(self, get_coding_rate)
     }
 
     pub(crate) fn frequency_valid(&self, f: u32) -> bool {
@@ -683,10 +710,6 @@ pub(crate) trait RegionHandler {
 
     fn get_rx_datarate(&self, datarate: DR, rx1_dr_offset: u8, window: &Window) -> DR;
     fn get_rx2_frequency(&self) -> u32;
-    fn get_coding_rate(&self) -> CodingRate {
-        DEFAULT_CODING_RATE
-    }
-
     fn check_tx_power(&self, tx_power: u8) -> Option<u8>;
 
     fn frequency_valid(&self, freq: u32) -> bool;

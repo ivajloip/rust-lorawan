@@ -1,10 +1,10 @@
-pub use lora_modulation::BaseBandModulationParams;
+pub use lora_modulation::{BaseBandModulationParams, Modulation};
 
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RfConfig {
     pub frequency: u32,
-    pub bb: BaseBandModulationParams,
+    pub modulation: Modulation,
     pub max_payload_len: u8,
 }
 

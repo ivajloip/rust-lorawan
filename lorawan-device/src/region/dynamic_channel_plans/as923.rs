@@ -93,54 +93,19 @@ use super::{Bandwidth, Datarate, SpreadingFactor};
 
 pub(crate) const DATARATES: [Option<Datarate>; NUM_DATARATES as usize] = [
     // DR0
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_12,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 59,
-        max_mac_payload_size_with_dwell_time: 0,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_12, Bandwidth::_125KHz, 59, 0)),
     // DR1
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_11,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 59,
-        max_mac_payload_size_with_dwell_time: 0,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_11, Bandwidth::_125KHz, 59, 0)),
     // DR2
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_10,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 123,
-        max_mac_payload_size_with_dwell_time: 19,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_10, Bandwidth::_125KHz, 123, 19)),
     // DR3
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_9,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 123,
-        max_mac_payload_size_with_dwell_time: 61,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_9, Bandwidth::_125KHz, 123, 61)),
     // DR4
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_8,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 250,
-        max_mac_payload_size_with_dwell_time: 133,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_8, Bandwidth::_125KHz, 250, 133)),
     // DR5
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_7,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 250,
-        max_mac_payload_size_with_dwell_time: 250,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_125KHz, 250, 250)),
     // DR6
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_7,
-        bandwidth: Bandwidth::_250KHz,
-        max_mac_payload_size: 250,
-        max_mac_payload_size_with_dwell_time: 250,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_250KHz, 250, 250)),
     // TODO: DR7: FSK: 50 kbps
     None,
     // DR8..DR14: RFU

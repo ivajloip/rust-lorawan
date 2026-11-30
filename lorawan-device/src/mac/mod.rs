@@ -9,7 +9,6 @@ use crate::{
     region,
 };
 use heapless::Vec;
-use lora_modulation::BaseBandModulationParams;
 use lorawan::maccommands::SerializableMacCommand;
 use lorawan::parser::DevAddr;
 use lorawan::types::DR;
@@ -694,11 +693,7 @@ impl Mac {
 
         RfConfig {
             frequency,
-            bb: BaseBandModulationParams::new(
-                datarate.spreading_factor,
-                datarate.bandwidth,
-                self.region.get_coding_rate(),
-            ),
+            modulation: datarate.modulation,
             max_payload_len: datarate.max_mac_payload_size,
         }
     }

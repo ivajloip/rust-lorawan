@@ -1007,7 +1007,7 @@ fn opcodes_match_swl2001() {
 mod lorawan_adapter {
     use super::*;
     use crate::lorawan_radio::{Error, LorawanRadio};
-    use lora_modulation::BaseBandModulationParams;
+    use lora_modulation::{BaseBandModulationParams, Modulation};
     use lorawan_device::async_device::radio::{PhyRxTx, RfConfig, RxConfig, RxMode as LorawanRxMode, RxStatus};
     use std::string::String;
 
@@ -1017,7 +1017,11 @@ mod lorawan_adapter {
         RxConfig {
             rf: RfConfig {
                 frequency: TEST_FREQ_HZ,
-                bb: BaseBandModulationParams::new(SpreadingFactor::_7, Bandwidth::_125KHz, CodingRate::_4_5),
+                modulation: Modulation::LoRa(BaseBandModulationParams::new(
+                    SpreadingFactor::_7,
+                    Bandwidth::_125KHz,
+                    CodingRate::_4_5,
+                )),
                 max_payload_len: 222,
             },
             mode,
@@ -1030,6 +1034,7 @@ mod lorawan_adapter {
             Ok(RxStatus::Rx(n, _)) => format!("Ok(Rx({n} bytes))"),
             Err(Error::Radio(e)) => format!("Err(Radio({e:?}))"),
             Err(Error::NoRxParams) => "Err(NoRxParams)".into(),
+            Err(Error::UnsupportedModulation) => "Err(UnsupportedModulation)".into(),
         }
     }
 
@@ -1113,6 +1118,7 @@ mod lorawan_adapter {
             Ok((len, _)) => assert_eq!(&buf[..len], b"clean"),
             Err(Error::Radio(e)) => panic!("rx_continuous surfaced the bad frame as an error: {e:?}"),
             Err(Error::NoRxParams) => panic!("no rx params"),
+            Err(Error::UnsupportedModulation) => panic!("unexpected modulation error"),
         }
     }
 }
