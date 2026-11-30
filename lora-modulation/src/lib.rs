@@ -217,6 +217,48 @@ impl BaseBandModulationParams {
     }
 }
 
+/// LR-FHSS coding rate
+#[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LrFhssCodingRate {
+    /// Code rate 1/3: 16 info bits per payload hop.
+    _1_3,
+    /// Code rate 2/3: 32 info bits per payload hop.
+    _2_3,
+}
+
+/// The modulation of a LoRaWAN datarate.
+#[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Modulation {
+    /// LoRa
+    LoRa(BaseBandModulationParams),
+    /// FSK (50 kbps, 25 kHz freq deviation, BT 1.0)
+    // TODO: add parameters, though LoRaWAN only uses single modulation?
+    Fsk,
+    /// LR-FHSS, uplink only
+    LrFhss(LrFhssCodingRate),
+}
+
+impl Modulation {
+    /// Time on air of a LoRaWAN frame with the given MAC payload length, in
+    /// microseconds.
+    ///
+    /// LoRa uses an 8-symbol preamble and an explicit header, per the
+    /// LoRaWAN frame structure.
+    ///
+    /// TODO: FSK and LR-FHSS (RP002-1.0.3 Table 110 and Figure 6)
+    pub fn time_on_air_us(&self, mac_payload_len: u8) -> u64 {
+        match self {
+            Modulation::LoRa(bb) => bb.time_on_air_us(Some(8), true, mac_payload_len) as u64,
+            Modulation::Fsk => unimplemented!("FSK time on air"),
+            Modulation::LrFhss(_) => unimplemented!("LR-FHSS time on air"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +292,27 @@ mod tests {
 
     fn lorawan_airtime_us(params: &BaseBandModulationParams, app_payload_length: u8) -> u32 {
         params.time_on_air_us(Some(8), true, LORAWAN_OVERHEAD + app_payload_length)
+    }
+
+    #[test]
+    fn modulation_time_on_air_matches_the_lora_frame() {
+        let app_payload_length = 25;
+        assert_eq!(
+            82_176,
+            Modulation::LoRa(SF7BW125).time_on_air_us(LORAWAN_OVERHEAD + app_payload_length)
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn fsk_time_on_air_is_not_implemented_yet() {
+        Modulation::Fsk.time_on_air_us(58);
+    }
+
+    #[test]
+    #[should_panic]
+    fn lr_fhss_time_on_air_is_not_implemented_yet() {
+        Modulation::LrFhss(LrFhssCodingRate::_1_3).time_on_air_us(58);
     }
 
     // data for time-on-air tests is verified against:
