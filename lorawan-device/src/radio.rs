@@ -8,6 +8,42 @@ pub struct RfConfig {
     pub max_payload_len: u8,
 }
 
+/// The modulations a radio implementation can actually transmit and
+/// receive.
+///
+/// LoRa is implicit and always supported, but FSK and LR-FHSS
+/// support depends on both silicon features and driver implementation.
+#[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModulationSupport {
+    pub fsk: bool,
+    pub lr_fhss: bool,
+}
+
+impl ModulationSupport {
+    /// LoRa only: the baseline every driver provides.
+    pub const LORA: Self = Self { fsk: false, lr_fhss: false };
+
+    pub const fn supports(&self, m: Modulation) -> bool {
+        match m {
+            Modulation::LoRa(_) => true,
+            Modulation::Fsk => self.fsk,
+            Modulation::LrFhss(_) => self.lr_fhss,
+        }
+    }
+
+    /// Whether the radio can *receive* at given modulation.
+    ///
+    /// LR-FHSS is uplink-only and therefore not receivable.
+    pub const fn supports_rx(&self, m: Modulation) -> bool {
+        match m {
+            Modulation::LoRa(_) => true,
+            Modulation::Fsk => self.fsk,
+            Modulation::LrFhss(_) => false,
+        }
+    }
+}
+
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RxMode {
@@ -108,5 +144,37 @@ impl<const N: usize> AsMut<[u8]> for RadioBuffer<N> {
 impl<const N: usize> AsRef<[u8]> for RadioBuffer<N> {
     fn as_ref(&self) -> &[u8] {
         &self.packet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lora_modulation::{Bandwidth, BaseBandModulationParams, CodingRate, SpreadingFactor};
+
+    #[test]
+    fn modulation_support() {
+        let lora = Modulation::LoRa(BaseBandModulationParams::new(
+            SpreadingFactor::_7,
+            Bandwidth::_125KHz,
+            CodingRate::_4_5,
+        ));
+        assert!(ModulationSupport::LORA.supports(lora));
+        assert!(!ModulationSupport::LORA.supports(Modulation::Fsk));
+        assert!(
+            !ModulationSupport::LORA
+                .supports(Modulation::LrFhss(lora_modulation::LrFhssCodingRate::_1_3))
+        );
+        let all = ModulationSupport { fsk: true, lr_fhss: true };
+        assert!(all.supports(Modulation::Fsk));
+        assert!(all.supports(Modulation::LrFhss(lora_modulation::LrFhssCodingRate::_1_3)));
+        // LR-FHSS is uplink-only: never receivable, even with full support.
+        assert!(
+            !ModulationSupport::LORA
+                .supports_rx(Modulation::LrFhss(lora_modulation::LrFhssCodingRate::_1_3))
+        );
+        assert!(!all.supports_rx(Modulation::LrFhss(lora_modulation::LrFhssCodingRate::_1_3)));
+        assert!(all.supports_rx(Modulation::Fsk));
+        assert!(ModulationSupport::LORA.supports_rx(lora));
     }
 }
