@@ -4,8 +4,6 @@
 /// 1. DR0 to DR5 (minimum set supported for certification)
 /// 2. DR0 to DR7
 /// 3. DR0 to DR11 (all data rates implemented)
-///
-/// Current status: DR0..DR5 (minimum set is supported)
 use super::*;
 
 const MAX_EIRP: u8 = 16;
@@ -94,21 +92,18 @@ pub(crate) const DATARATES: [Option<Datarate>; NUM_DATARATES as usize] = [
     Some(Datarate::lora(SpreadingFactor::_8, Bandwidth::_125KHz, 250, 250)),
     // DR5
     Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_125KHz, 250, 250)),
-    None,
-    /*
-    // TODO: DR6: Can be enabled once DR7 is implemented
+    // DR6
     Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_250KHz, 250, 250)),
-    */
-    // TODO: DR7: FSK: 50 kbps
-    None,
-    // TODO: DR8: LR-FHSS CR1/3: 137 kHz BW
-    None,
-    // TODO: DR9: LR-FHSS CR2/3: 137 kHz BW
-    None,
-    // TODO: DR10: LR-FHSS CR1/3: 336 kHz BW
-    None,
-    // TODO: DR11: LR-FHSS CR2/3: 336 kHz BW
-    None,
+    // DR7: FSK 50 kbps
+    Some(Datarate::fsk(250)),
+    // DR8: LR-FHSS CR1/3, 137 kHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_1_3, 58)),
+    // DR9: LR-FHSS CR2/3, 137 kHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_2_3, 123)),
+    // DR10: LR-FHSS CR1/3, 336 kHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_1_3, 58)),
+    // DR11: LR-FHSS CR2/3, 336 kHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_2_3, 123)),
     // DR12..DR14: RFU
     None,
     None,

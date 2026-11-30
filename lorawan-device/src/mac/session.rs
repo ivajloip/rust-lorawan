@@ -725,8 +725,11 @@ impl Session {
                     let rx1_dr_offset = region.rx1_dr_offset_validate(dl.rx1_dr_offset());
                     let rx2_dr = match dl.rx2_data_rate() {
                         DR::_15 => Some(configuration.rx2_data_rate),
-                        n => (region.certified_datarates(support, true) & (1u16 << n as u8) != 0)
-                            .then(|| Some(n)),
+                        n => {
+                            let ok =
+                                region.certified_datarates(support, true) & (1u16 << n as u8) != 0;
+                            ok.then_some(n).map(Some)
+                        }
                     };
                     if freq_ack && let (Some(rx2_dr), Some(rx1_dr_offset)) = (rx2_dr, rx1_dr_offset)
                     {
@@ -1771,23 +1774,17 @@ mod tests {
         assert_eq!(next_fcnt_down(Some(0xFFFF_FFFE), 0), None);
     }
 
-    // TODO: Define EU868 DR6-DR11 in region table...
     #[test]
-    #[should_panic]
     fn set_datarate_honors_the_radio_modulation_support() {
-        // LoRa-only radio: FSK DR7 is rejected even though an extended
-        // channel covers it.
+        // LoRa-only radio: the device certifies to the highest set the
+        // radio satisfies (DR0..=DR5), so DR6 (LoRa SF7/250k) and DR7
+        // (FSK) are rejected even though the region defines them.
         let mut mac = eu868_mac();
         mac.configuration.adr_enabled = false;
-        mac.region.handle_new_channel(
-            3,
-            867_100_000,
-            Some(lorawan::types::DataRateRange::new_range(DR::_0, DR::_11)),
-        );
-        assert_eq!(mac.set_datarate(DR::_6), Ok(()));
+        assert_eq!(mac.set_datarate(DR::_6), Err(SetDatarateError::UnsupportedDataRate));
         assert_eq!(mac.set_datarate(DR::_7), Err(SetDatarateError::UnsupportedDataRate));
 
-        // FSK-capable radio: the same DR7 is accepted.
+        // FSK-capable radio: the same DR6 and DR7 are accepted.
         let mut fsk_mac = Mac::new(
             region::Configuration::new(region::Region::EU868),
             14,
@@ -1800,19 +1797,18 @@ mod tests {
             867_100_000,
             Some(lorawan::types::DataRateRange::new_range(DR::_0, DR::_11)),
         );
+        assert_eq!(fsk_mac.set_datarate(DR::_6), Ok(()));
         assert_eq!(fsk_mac.set_datarate(DR::_7), Ok(()));
         // The radio still has no FHSS: DR8 is rejected.
         assert_eq!(fsk_mac.set_datarate(DR::_8), Err(SetDatarateError::UnsupportedDataRate));
     }
 
-    // TODO: EU868 DR6-DR11 are undefined until the datarates are defined.
     #[test]
-    #[should_panic]
     fn adr_backoff_skips_unsupported_datarates() {
         let region = region::Configuration::new(region::Region::EU868);
-        // LoRa-only radio at DR8 (FHSS): the backoff skips FSK DR7 and
-        // lands on the highest supported LoRa DR, DR6.
-        assert_eq!(next_lower_datarate(ModulationSupport::LORA, &region, DR::_8), Some(DR::_6));
+        // LoRa-only radio at DR8 (FHSS): the certified set stops at DR5,
+        // so the backoff lands there.
+        assert_eq!(next_lower_datarate(ModulationSupport::LORA, &region, DR::_8), Some(DR::_5));
         // With FSK support, DR8 backs off to the FSK DR7.
         let support = ModulationSupport { fsk: true, lr_fhss: false };
         assert_eq!(next_lower_datarate(support, &region, DR::_8), Some(DR::_7));

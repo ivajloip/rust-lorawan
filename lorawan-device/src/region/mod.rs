@@ -874,34 +874,105 @@ mod tests {
     #[cfg(feature = "region-eu868")]
     fn eu868_satisfied_sets() {
         use crate::region::dynamic_channel_plans::eu868::EU868Region;
-        // TODO: Plug in the FSK and LR-FHSS datarates
+        // LoRa only: the minimum set only.
         assert_eq!(EU868Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+        // LoRa + FSK (DR0-DR7): the first two sets.
+        assert_eq!(
+            EU868Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b011
+        );
+        // All modulations (DR0-DR11): every set.
+        assert_eq!(
+            EU868Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: true }),
+            0b111
+        );
     }
 
     #[test]
     #[cfg(feature = "region-in865")]
     fn in865_satisfied_sets() {
         use crate::region::dynamic_channel_plans::in865::IN865Region;
-        // DR6 is RFU in the IN865 table: LoRa only covers the minimum set.
+        // DR6 is RFU in the IN865 table: LoRa only covers the minimum set
+        // FSK adds the second option (DR0-DR5 + DR7).
         assert_eq!(IN865Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+        assert_eq!(
+            IN865Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b11
+        );
     }
 
     #[test]
     #[cfg(feature = "region-us915")]
     fn us915_satisfied_sets() {
         use crate::region::fixed_channel_plans::us915::US915Region;
-        // DR7 is RFU in the US915 table: LoRa only (DR0-DR4, DR8-DR13)
-        // covers the minimum set.
+        // DR7 is RFU in the US915 table:
+        // - LoRa only (DR0-DR4, DR8-DR13) covers the minimum set
+        // - the full option needs the LR-FHSS DR5/DR6
         assert_eq!(US915Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+        assert_eq!(
+            US915Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b001
+        );
+        assert_eq!(
+            US915Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: true }),
+            0b11
+        );
     }
 
     #[test]
     #[cfg(feature = "region-au915")]
     fn au915_satisfied_sets() {
         use crate::region::fixed_channel_plans::au915::AU915Region;
-        // DR7 is a defined (FHSS) datarate in AU915: LoRa only (DR0-DR6,
-        // DR8-DR13) covers the minimum set.
+        // DR7 is a defined (FHSS) datarate in AU915:
+        // - LoRa only (DR0-DR6, DR8-DR13) covers the minimum set
+        // - the full option needs DR7
         assert_eq!(AU915Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+        assert_eq!(
+            AU915Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: true }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-eu433")]
+    fn eu433_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::eu433::EU433Region;
+        // DR7 is FSK: LoRa-only covers the minimum set, FSK adds the
+        // second option (DR0-DR7).
+        assert_eq!(EU433Region::satisfied_sets(ModulationSupport::LORA), 0b01);
+        assert_eq!(
+            EU433Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-as923-1")]
+    fn as923_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::as923::AS923Region;
+        // DR7 is FSK: LoRa-only covers the minimum set, FSK adds the
+        // second option (DR0-DR7).
+        assert_eq!(AS923Region::<923_200_000, 0>::satisfied_sets(ModulationSupport::LORA), 0b01);
+        assert_eq!(
+            AS923Region::<923_200_000, 0>::satisfied_sets(ModulationSupport {
+                fsk: true,
+                lr_fhss: false
+            }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-ru864")]
+    fn ru864_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::ru864::RU864Region;
+        // DR7 is FSK: LoRa-only covers the minimum set, FSK adds the
+        // second option (DR0-DR7).
+        assert_eq!(RU864Region::satisfied_sets(ModulationSupport::LORA), 0b01);
+        assert_eq!(
+            RU864Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b11
+        );
     }
 
     #[test]
@@ -909,6 +980,31 @@ mod tests {
     fn eu868_join_datarate_is_dr0() {
         let r = Configuration::new(Region::EU868);
         assert_eq!(r.get_join_datarate(), DR::_0);
+    }
+
+    #[test]
+    #[cfg(feature = "region-eu868")]
+    fn eu868_fsk_and_fhss_datarates() {
+        // DR7 is the FSK datarate
+        // DR8-DR11 are LR-FHSS
+        let r = Configuration::new(Region::EU868);
+        assert!(!fixed_channel_plans::is_wideband(r.get_datarate(6).unwrap()));
+        assert_eq!(r.get_datarate(7).unwrap().modulation, Modulation::Fsk);
+        assert!(!fixed_channel_plans::is_wideband(r.get_datarate(7).unwrap()));
+        assert_eq!(r.get_datarate(7).unwrap().max_mac_payload_size, 250);
+        assert_eq!(
+            r.get_datarate(8).unwrap().modulation,
+            Modulation::LrFhss(LrFhssCodingRate::_1_3)
+        );
+        assert!(fixed_channel_plans::is_wideband(r.get_datarate(8).unwrap()));
+        assert_eq!(r.get_datarate(9).unwrap().max_mac_payload_size, 123);
+        assert_eq!(
+            r.get_datarate(10).unwrap().modulation,
+            Modulation::LrFhss(LrFhssCodingRate::_1_3)
+        );
+        assert_eq!(r.get_datarate(11).unwrap().max_mac_payload_size, 123);
+        // DR12..DR14 are RFU.
+        assert!(r.get_datarate(12).is_none());
     }
 
     #[test]
