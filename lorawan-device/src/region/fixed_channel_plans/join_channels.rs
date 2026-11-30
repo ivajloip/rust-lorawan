@@ -236,6 +236,7 @@ impl_join_bias!(US915);
 mod test {
     use super::*;
     use crate::mac::Response;
+    use crate::radio::ModulationSupport;
     use crate::{
         AppEui, AppKey, DevEui, NetworkCredentials,
         mac::{Mac, SendData},
@@ -337,7 +338,7 @@ mod test {
         use lora_modulation::{Bandwidth, SpreadingFactor};
 
         let mut rng = rand_core::OsRng;
-        let mut mac = Mac::new(US915::new().into(), 21, 2);
+        let mut mac = Mac::new(US915::new().into(), 21, 2, ModulationSupport::LORA);
         let mut buf: RadioBuffer<255> = RadioBuffer::new();
         let credentials = NetworkCredentials::new(
             AppEui::from([0x0; 8]),
@@ -375,7 +376,7 @@ mod test {
     fn test_full_mac_compliant_bias() {
         let mut us915 = US915::new();
         us915.set_join_bias(Subband::_2);
-        let mut mac = Mac::new(us915.into(), 21, 2);
+        let mut mac = Mac::new(us915.into(), 21, 2, ModulationSupport::LORA);
 
         let mut buf: RadioBuffer<255> = RadioBuffer::new();
         let (tx_config, rx_windows, _dev_nonce) = mac
@@ -439,7 +440,7 @@ mod test {
     fn test_full_mac_non_compliant_bias() {
         let mut us915 = US915::new();
         us915.set_join_bias_and_noncompliant_retries(Subband::_2, 8);
-        let mut mac = Mac::new(us915.into(), 21, 2);
+        let mut mac = Mac::new(us915.into(), 21, 2, ModulationSupport::LORA);
 
         let mut buf: RadioBuffer<255> = RadioBuffer::new();
         let (tx_config, rx_windows, _dev_nonce) = mac

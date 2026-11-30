@@ -554,6 +554,12 @@ impl Configuration {
         region_dispatch!(self, get_datarate, dr)
     }
 
+    /// The datarates the device is certified for with the given radio
+    /// support: bit *n* of the result is DR*n* (`rx` for receive).
+    pub(crate) fn certified_datarates(&self, support: ModulationSupport, rx: bool) -> u16 {
+        region_static_dispatch!(self, certified_datarates, support, rx)
+    }
+
     pub(crate) fn check_tx_power(&self, tx_power: u8) -> Option<Option<u8>> {
         region_dispatch!(self, check_tx_power, tx_power).map(Some)
     }

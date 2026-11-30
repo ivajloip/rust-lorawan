@@ -118,6 +118,10 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
     pub fn get_max_payload_length(datarate: DR, repeater_compatible: bool, dwell_time: bool) -> u8 {
         R::get_max_payload_length(datarate, repeater_compatible, dwell_time)
     }
+
+    pub(crate) fn certified_datarates(support: ModulationSupport, rx: bool) -> u16 {
+        R::certified_datarates(support, rx)
+    }
 }
 
 pub(crate) trait DynamicChannelRegion: ChannelRegion {

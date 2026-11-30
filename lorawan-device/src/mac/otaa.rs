@@ -1,5 +1,6 @@
 use super::{Response, del_to_delay_ms, reset_network, session::Session};
 use crate::nvm::PersistentIdentity;
+use crate::radio::ModulationSupport;
 use crate::radio::RadioBuffer;
 use crate::region::Configuration;
 use crate::{AppEui, AppKey, DevEui};
@@ -56,6 +57,7 @@ impl Otaa {
         configuration: &mut super::Configuration,
         identity: Option<&mut PersistentIdentity>,
         rx: &mut RadioBuffer<N>,
+        support: ModulationSupport,
     ) -> Option<Session> {
         if let Ok(decrypt) = DecryptedJoinAcceptPayload::check_mic_and_decrypt_in_place(
             rx.as_mut_for_read(),
@@ -82,7 +84,7 @@ impl Otaa {
                 configuration.rx1_dr_offset = rx1_dr_offset;
             }
             let rx2_data_rate = dl_settings.rx2_data_rate();
-            if region.get_datarate(rx2_data_rate as u8).is_some() {
+            if region.certified_datarates(support, true) & (1u16 << rx2_data_rate as u8) != 0 {
                 configuration.rx2_data_rate = Some(rx2_data_rate);
             }
             return Some(Session::derive_new(&decrypt, self.dev_nonce, &self.network_credentials));
