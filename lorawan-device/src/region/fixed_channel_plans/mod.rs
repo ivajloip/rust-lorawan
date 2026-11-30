@@ -5,6 +5,19 @@ use lorawan::maccommands::ChannelMask;
 mod join_channels;
 use join_channels::JoinChannels;
 
+/// Whether the given datarate uses the wideband (64..71) channel set of the
+/// fixed channel plans: the 500 kHz LoRa datarates and LR-FHSS, which hops
+/// the whole TX band.
+fn is_wideband(datarate: &Datarate) -> bool {
+    match datarate.modulation {
+        Modulation::LoRa(BaseBandModulationParams { bw, .. }) => {
+            matches!(bw, Bandwidth::_500KHz)
+        }
+        Modulation::Fsk => false,
+        Modulation::LrFhss(_) => true,
+    }
+}
+
 #[cfg(feature = "region-au915")]
 mod au915;
 #[cfg(feature = "region-us915")]
@@ -168,13 +181,11 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
         if let Some(dr) = dr
             && let Some(dr) = &F::datarates()[dr as usize]
         {
-            return match dr.bandwidth {
-                Bandwidth::_500KHz => (64..=71).any(|i| channel_mask.is_enabled(i).unwrap()),
-                Bandwidth::_125KHz => {
-                    // Check that at least two channels are enabled
-                    (0..64).filter(|&i| channel_mask.is_enabled(i).unwrap()).take(2).count() == 2
-                }
-                _ => true,
+            return if is_wideband(dr) {
+                (64..=71).any(|i| channel_mask.is_enabled(i).unwrap())
+            } else {
+                // Check that at least two channels are enabled
+                (0..64).filter(|&i| channel_mask.is_enabled(i).unwrap()).take(2).count() == 2
             };
         }
         false
@@ -225,10 +236,10 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
                     (datarate, channel)
                 } else {
                     // For the data frame, the datarate impacts which channel sets we can choose
-                    // from. If the datarate bandwidth is 500 kHz, we must use
-                    // channels 64..=71. Else, we must use 0-63
-                    let bandwidth = F::datarates()[datarate as usize].as_ref().unwrap().bandwidth;
-                    let (start, end) = if bandwidth == Bandwidth::_500KHz {
+                    // from. If the datarate uses the wideband channel set,
+                    // we must use channels 64..=71. Else, we must use 0-63
+                    let wideband = is_wideband(F::datarates()[datarate as usize].as_ref().unwrap());
+                    let (start, end) = if wideband {
                         (64, 72)
                     } else {
                         (0, 64)
@@ -256,7 +267,7 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
             }
         };
         TxChannel {
-            datarate: F::datarates()[dr as usize].clone().unwrap(),
+            datarate: F::datarates()[dr as usize].unwrap(),
             dr,
             frequency: F::uplink_channels()[channel as usize],
             rx1_frequency: F::downlink_channels()[(channel % 8) as usize],

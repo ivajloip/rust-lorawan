@@ -89,8 +89,12 @@ where
     }
 
     fn get_rx_window_timing(&self, rf: &lorawan_device::async_device::radio::RfConfig) -> RxWindowTiming {
+        let bb = match rf.modulation.lora() {
+            Some(bb) => bb,
+            None => unimplemented!("non-LoRa receive window timing"),
+        };
         compute_rx_window_timing(
-            rf.bb.symbol_duration_us(),
+            bb.symbol_duration_us(),
             self.min_rx_symbols,
             self.system_max_rx_error_ms,
             self.rx_window_lead_time,
@@ -104,11 +108,24 @@ where
 pub enum Error {
     Radio(RadioError),
     NoRxParams,
+    /// Configuration uses modulation that LoRaWAN radio does not support.
+    UnsupportedModulation,
 }
 
 impl From<RadioError> for Error {
     fn from(err: RadioError) -> Self {
         Error::Radio(err)
+    }
+}
+
+/// The LoRa baseband parameters of the given configuration.
+/// TODO: Only LoRa path is implemented
+fn lora_modulation(
+    rf: &lorawan_device::async_device::radio::RfConfig,
+) -> Result<&lora_modulation::BaseBandModulationParams, Error> {
+    match rf.modulation.lora() {
+        Some(bb) => Ok(bb),
+        None => Err(Error::UnsupportedModulation),
     }
 }
 
@@ -125,12 +142,10 @@ where
     const MAX_RADIO_POWER: u8 = P;
 
     async fn tx(&mut self, config: TxConfig, buffer: &[u8]) -> Result<u32, Self::PhyError> {
-        let mdltn_params = self.lora.create_modulation_params(
-            config.rf.bb.sf,
-            config.rf.bb.bw,
-            config.rf.bb.cr,
-            config.rf.frequency,
-        )?;
+        let bb = lora_modulation(&config.rf)?;
+        let mdltn_params = self
+            .lora
+            .create_modulation_params(bb.sf, bb.bw, bb.cr, config.rf.frequency)?;
         let mut tx_pkt_params = self
             .lora
             .create_tx_packet_params(8, false, true, false, &mdltn_params)?;
@@ -143,14 +158,16 @@ where
     }
 
     async fn setup_rx(&mut self, config: RxConfig) -> Result<(), Self::PhyError> {
-        let mode = RxMode::from(config.mode, config.rf.bb);
+        let bb = lora_modulation(&config.rf)?;
+        let mode = RxMode::from(config.mode, *bb);
         self.setup_rx_mode(config, mode).await
     }
 
     async fn setup_rx_window(&mut self, config: RxConfig, timing: RxWindowTiming) -> Result<(), Self::PhyError> {
+        let bb = lora_modulation(&config.rf)?;
         let mode = select_single_rx_mode(
             timing.timeout_symbols,
-            config.rf.bb.symbol_duration_us(),
+            bb.symbol_duration_us(),
             RK::MAX_SINGLE_RX_SYMBOLS,
             RK::SUPPORTS_TIMED_SINGLE_RX,
         );
@@ -213,12 +230,10 @@ where
     DLY: DelayNs,
 {
     async fn setup_rx_mode(&mut self, config: RxConfig, mode: RxMode) -> Result<(), Error> {
-        let mdltn_params = self.lora.create_modulation_params(
-            config.rf.bb.sf,
-            config.rf.bb.bw,
-            config.rf.bb.cr,
-            config.rf.frequency,
-        )?;
+        let bb = lora_modulation(&config.rf)?;
+        let mdltn_params = self
+            .lora
+            .create_modulation_params(bb.sf, bb.bw, bb.cr, config.rf.frequency)?;
         let rx_pkt_params = self
             .lora
             .create_rx_packet_params(8, false, 255, true, true, &mdltn_params)?;

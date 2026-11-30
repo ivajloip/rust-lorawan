@@ -1219,10 +1219,14 @@ pub trait Timings {
     /// preamble timeout.
     fn get_rx_window_timing(&self, rf: &RfConfig) -> RxWindowTiming {
         const PREAMBLE_SYMBOLS: u16 = 13;
+        let bb = match rf.modulation.lora() {
+            Some(bb) => bb,
+            None => unimplemented!("non-LoRa receive window timing"),
+        };
         RxWindowTiming {
             offset_ms: -(self.get_rx_window_lead_time_ms().min(i32::MAX as u32) as i32),
             timeout_symbols: PREAMBLE_SYMBOLS
-                .saturating_add(rf.bb.delay_in_symbols_ceil(self.get_rx_window_buffer())),
+                .saturating_add(bb.delay_in_symbols_ceil(self.get_rx_window_buffer())),
         }
     }
 }

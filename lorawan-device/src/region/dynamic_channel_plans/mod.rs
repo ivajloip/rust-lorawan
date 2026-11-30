@@ -241,7 +241,7 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
                 // SAFETY: Join channels SHALL be always present
                 let channel = self.channels[index].unwrap();
                 TxChannel {
-                    datarate: R::datarates()[datarate as usize].clone().unwrap(),
+                    datarate: R::datarates()[datarate as usize].unwrap(),
                     dr: datarate,
                     frequency: channel.ul_frequency(),
                     rx1_frequency: channel.rx1_frequency(),
@@ -261,7 +261,7 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
                     .expect("at least one enabled channel");
                 let ch = self.channels[index].unwrap();
                 TxChannel {
-                    datarate: R::datarates()[datarate as usize].clone().unwrap(),
+                    datarate: R::datarates()[datarate as usize].unwrap(),
                     dr: datarate,
                     frequency: ch.ul_frequency(),
                     rx1_frequency: ch.rx1_frequency(),

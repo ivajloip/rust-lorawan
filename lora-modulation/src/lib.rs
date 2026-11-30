@@ -243,6 +243,14 @@ pub enum Modulation {
 }
 
 impl Modulation {
+    /// The LoRa baseband parameters, if this is a LoRa modulation.
+    pub const fn lora(&self) -> Option<&BaseBandModulationParams> {
+        match self {
+            Modulation::LoRa(bb) => Some(bb),
+            Modulation::Fsk | Modulation::LrFhss(_) => None,
+        }
+    }
+
     /// Time on air of a LoRaWAN frame with the given MAC payload length, in
     /// microseconds.
     ///

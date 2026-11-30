@@ -349,23 +349,23 @@ mod test {
         for _ in 0..9 {
             let (tx_config, rx_windows, _) =
                 mac.join_otaa::<_, 255>(&mut rng, credentials.clone(), &mut buf).unwrap();
-            if tx_config.rf.bb.bw == Bandwidth::_500KHz {
+            if tx_config.rf.modulation.lora().unwrap().bw == Bandwidth::_500KHz {
                 // Join on the fat bank is forced to DR4 (SF8/500kHz)...
-                assert_eq!(tx_config.rf.bb.sf, SpreadingFactor::_8);
+                assert_eq!(tx_config.rf.modulation.lora().unwrap().sf, SpreadingFactor::_8);
                 // ...so RX1 must open at DR13 (SF7/500kHz), not at the DR derived from the
                 // device's configured data rate (DR0 => RX1 DR10, SF10/500kHz).
-                assert_eq!(rx_windows.rx1.bb.bw, Bandwidth::_500KHz);
-                assert_eq!(rx_windows.rx1.bb.sf, SpreadingFactor::_7);
+                assert_eq!(rx_windows.rx1.modulation.lora().unwrap().bw, Bandwidth::_500KHz);
+                assert_eq!(rx_windows.rx1.modulation.lora().unwrap().sf, SpreadingFactor::_7);
                 checked_fat_bank = true;
             } else {
                 // Joins on 125 kHz channels are forced to DR0 => RX1 at DR10 (SF10/500kHz)
-                assert_eq!(tx_config.rf.bb.sf, SpreadingFactor::_10);
-                assert_eq!(rx_windows.rx1.bb.bw, Bandwidth::_500KHz);
-                assert_eq!(rx_windows.rx1.bb.sf, SpreadingFactor::_10);
+                assert_eq!(tx_config.rf.modulation.lora().unwrap().sf, SpreadingFactor::_10);
+                assert_eq!(rx_windows.rx1.modulation.lora().unwrap().bw, Bandwidth::_500KHz);
+                assert_eq!(rx_windows.rx1.modulation.lora().unwrap().sf, SpreadingFactor::_10);
             }
             // RX2 is always DR8 (SF12/500kHz) at 923.3 MHz for US915
             assert_eq!(rx_windows.rx2.frequency, 923_300_000);
-            assert_eq!(rx_windows.rx2.bb.sf, SpreadingFactor::_12);
+            assert_eq!(rx_windows.rx2.modulation.lora().unwrap().sf, SpreadingFactor::_12);
             mac.rx2_complete();
         }
         assert!(checked_fat_bank, "9 join attempts must include one 500 kHz channel");

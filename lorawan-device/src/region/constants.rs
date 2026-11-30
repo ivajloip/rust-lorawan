@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use lora_modulation::{Bandwidth, CodingRate, SpreadingFactor};
+use lora_modulation::{Bandwidth, SpreadingFactor};
 
 pub(crate) const RECEIVE_DELAY1: u32 = 1000;
 pub(crate) const RECEIVE_DELAY2: u32 = RECEIVE_DELAY1 + 1000; // must be RECEIVE_DELAY + 1 s
@@ -42,5 +42,4 @@ pub(crate) const RP002_VERSION: [u8; 4] = [2, 1, 0, 3];
 
 pub(crate) const DEFAULT_BANDWIDTH: Bandwidth = Bandwidth::_125KHz;
 pub(crate) const DEFAULT_SPREADING_FACTOR: SpreadingFactor = SpreadingFactor::_7;
-pub(crate) const DEFAULT_CODING_RATE: CodingRate = CodingRate::_4_5;
 pub(crate) const DEFAULT_DBM: i8 = 14;
