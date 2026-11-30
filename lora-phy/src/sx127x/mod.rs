@@ -14,6 +14,8 @@ use crate::mod_params::*;
 use crate::mod_traits::IrqState;
 use crate::{InterfaceVariant, RadioKind, SpiInterface};
 use lora_modulation::BaseBandModulationParams;
+#[cfg(feature = "lorawan-radio")]
+use lorawan_device::async_device::radio::ModulationSupport;
 
 // TCXO flag
 const TCXO_FOR_OSCILLATOR: u8 = 0x10u8;
@@ -149,6 +151,10 @@ where
     // needs headroom over the 8-symbol LoRaWAN preamble to latch reliably; 6
     // (the trait default) is too short and drops downlinks at higher rates.
     const DEFAULT_MIN_RX_SYMBOLS: u16 = 8;
+
+    // TODO: chip also supports GFSK (no LR-FHSS support).
+    #[cfg(feature = "lorawan-radio")]
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
 
     // RegSymbTimeout is 10 bits and there is no wall-clock RX timer to fall
     // back on, so longer windows clamp (SUPPORTS_TIMED_SINGLE_RX stays false).

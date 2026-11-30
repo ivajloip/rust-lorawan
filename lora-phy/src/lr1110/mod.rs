@@ -51,6 +51,8 @@ use crate::mod_params::*;
 use crate::mod_traits::IrqState;
 use crate::{InterfaceVariant, RadioKind};
 use lora_modulation::BaseBandModulationParams;
+#[cfg(feature = "lorawan-radio")]
+use lorawan_device::async_device::radio::ModulationSupport;
 pub use radio_kind_params::{PaSelection, SetDioAsRfSwitchParams};
 
 // Internal frequency of the radio
@@ -1927,6 +1929,10 @@ where
     // the default stays conservative. Overridable at runtime with
     // set_min_rx_symbols.
     const DEFAULT_MIN_RX_SYMBOLS: u16 = 13;
+
+    // TODO: chip also supports GFSK and LR-FHSS.
+    #[cfg(feature = "lorawan-radio")]
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
 
     // Retention sleep preserves the radio configuration (validated on the
     // bench: modulation, packet params, sync word, RF-switch table and PA
