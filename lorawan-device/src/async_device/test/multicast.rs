@@ -66,24 +66,37 @@ fn assert_mc_group_setup_ans(uplink: &Uplink) {
     });
 }
 
+/// Check the uplink carries the app data sent with the exchange.
+fn assert_app_data(uplink: &Uplink) {
+    let mut uplink = uplink.clone();
+    let decrypted = util::decrypt_uplink(&mut uplink);
+    assert_eq!(decrypted.f_port(), Some(1));
+    let FrmPayload::Data(data) = decrypted.frm_payload() else {
+        panic!("expected data payload");
+    };
+    assert_eq!(data, [1, 2, 3]);
+}
+
 #[tokio::test]
 async fn test_multicast_remote_setup() {
     let mut net = setup_multicast().await;
 
-    // The setup downlink stages the answer; it is sent on the next uplink.
+    // The setup downlink stages the answer; it is sent right away during
+    // the listen.
     let r = net.listen(vec![mc_group_setup_req()]).await;
     let Ok(ListenResponse::Multicast(MulticastResponse::NewSession { group_id })) = r.response()
     else {
         panic!("expected NewSession response, got {:?}", r.response());
     };
     assert_eq!(*group_id, 1); // Group ID from the setup request
-    assert_eq!(r.uplinks().len(), 0);
+    assert_eq!(r.uplinks().len(), 1);
+    assert_mc_group_setup_ans(r.uplink(0));
 
-    // The next regular uplink carries the McGroupSetupAns instead of the app data.
+    // The app data is not dropped to carry the answer.
     let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
     r.expect_rx_complete();
     assert_eq!(r.uplinks().len(), 1);
-    assert_mc_group_setup_ans(r.uplink(0));
+    assert_app_data(r.uplink(0));
 
     // Verify the session was created correctly
     let (fetched_group_id, stored_session) =
@@ -129,19 +142,14 @@ async fn test_multicast_package_version_answered_immediately() {
 #[tokio::test]
 async fn test_multicast_group_delete() {
     let mut net = setup_multicast().await;
-    // Stage the setup answer; it is sent on the next uplink.
+    // The setup answer is sent right away during the listen.
     let r = net.listen(vec![mc_group_setup_req()]).await;
-    assert_eq!(r.uplinks().len(), 0);
-    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
-    r.expect_rx_complete();
+    assert_eq!(r.uplinks().len(), 1);
     assert_mc_group_setup_ans(r.uplink(0));
 
-    // Delete the group: the delete answer is staged and sent on the next uplink.
+    // Delete the group: the delete answer is staged and sent right away.
     let r = net.listen(vec![mc_group_delete_req(0x01), Pkt::app(1, &[1, 2, 3])]).await;
     r.expect_downlink_received();
-    assert_eq!(r.uplinks().len(), 0);
-    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
-    r.expect_rx_complete();
     assert_eq!(r.uplinks().len(), 1);
     assert_multicast_answer(r.uplink(0), |msg| {
         let UplinkRemoteSetup::McGroupDeleteAns(ans) = msg else {
@@ -156,19 +164,14 @@ async fn test_multicast_group_delete() {
 #[tokio::test]
 async fn test_multicast_invalid_group_delete() {
     let mut net = setup_multicast().await;
-    // Stage the setup answer; it is sent on the next uplink.
+    // The setup answer is sent right away during the listen.
     let r = net.listen(vec![mc_group_setup_req()]).await;
-    assert_eq!(r.uplinks().len(), 0);
-    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
-    r.expect_rx_complete();
+    assert_eq!(r.uplinks().len(), 1);
     assert_mc_group_setup_ans(r.uplink(0));
 
-    // Delete an unknown group: the delete answer is staged and sent on the next uplink.
+    // Delete an unknown group: the delete answer is staged and sent right away.
     let r = net.listen(vec![mc_group_delete_req(0x03), Pkt::app(1, &[1, 2, 3])]).await;
     r.expect_downlink_received();
-    assert_eq!(r.uplinks().len(), 0);
-    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
-    r.expect_rx_complete();
     assert_eq!(r.uplinks().len(), 1);
     assert_multicast_answer(r.uplink(0), |msg| {
         let UplinkRemoteSetup::McGroupDeleteAns(ans) = msg else {
@@ -197,7 +200,7 @@ async fn test_multicast_state_dropped_on_dut_reset_req() {
 }
 
 /// A remote setup request at the terminal counter is staged, but the answer
-/// cannot be sent on the next uplink: the exchange reports SessionExpired.
+/// cannot be sent right away: the listen reports SessionExpired.
 #[tokio::test]
 async fn test_multicast_setup_expired_reports_session_expired() {
     let mut net = setup_multicast().await;
@@ -205,18 +208,12 @@ async fn test_multicast_setup_expired_reports_session_expired() {
     session.fcnt_up = 0xFFFF_FFFF;
     session.retransmissions = 1;
 
-    // The setup is staged; it is sent on the next uplink.
+    // The setup is staged, but answer cannot be prepared at the terminal
+    // counter, so the listen reports SessionExpired.
     let r = net.listen(vec![mc_group_setup_req()]).await;
     assert!(
-        matches!(r.response(), Ok(ListenResponse::Multicast(MulticastResponse::NewSession { .. }))),
-        "the setup is staged, got {:?}",
-        r.response()
-    );
-    // The terminal counter prevents the answer from being prepared on the next uplink.
-    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
-    assert!(
-        matches!(r.response(), Ok(SendResponse::SessionExpired)),
-        "the setup frame cannot be prepared at the terminal counter, got {:?}",
+        matches!(r.response(), Ok(ListenResponse::SessionExpired)),
+        "the answer frame cannot be prepared at the terminal counter, got {:?}",
         r.response()
     );
 }

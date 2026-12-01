@@ -1124,9 +1124,9 @@ where
             else {
                 continue;
             };
-            // A confirmed downlink's ACK is sent right away, as a regular
-            // uplink with its own RX windows, before the frame is reported.
-            if self.mac.has_pending_immediate_ack() {
+            // A confirmed downlink's ACK and a staged package answer are
+            // sent right away, as a regular uplink with its own RX windows.
+            if self.mac.has_pending_immediate_ack() || self.mac.has_pending_package_answer() {
                 let empty = SendData { data: &[], fport: 0, confirmed: false };
                 let (tx_config, rx_windows, _fcnt_up) =
                     match self.mac.send::<G, N>(&mut self.rng, &mut self.radio_buffer, &empty) {
