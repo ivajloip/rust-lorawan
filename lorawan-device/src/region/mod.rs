@@ -693,8 +693,9 @@ impl Configuration {
         index: u8,
         freq: u32,
         data_rates: Option<DataRateRange>,
+        support: ModulationSupport,
     ) -> (bool, bool) {
-        mut_region_dispatch!(self, handle_new_channel, index, freq, data_rates)
+        mut_region_dispatch!(self, handle_new_channel, index, freq, data_rates, support)
     }
 
     pub(crate) fn rx1_dr_offset_validate(&self, value: u8) -> Option<u8> {
@@ -766,6 +767,7 @@ pub(crate) trait RegionHandler {
         index: u8,
         freq: u32,
         data_rates: Option<DataRateRange>,
+        support: ModulationSupport,
     ) -> (bool, bool);
 
     fn get_datarate(&self, dr: u8) -> Option<&Datarate>;

@@ -337,6 +337,7 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
         index: u8,
         freq: u32,
         dr: Option<DataRateRange>,
+        support: ModulationSupport,
     ) -> (bool, bool) {
         // Join channels are readonly - these cannot be modified!
         if index < R::NUM_JOIN_CHANNELS {
@@ -357,11 +358,11 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
         // Check if DataRateRange is valid and supported
         if let Some(r) = dr {
             // max_data_rate() comes from a received NewChannelReq and can be up to 15
-            // (DR15 / RFU); datarates() only has NUM_DATARATES (15) entries, so an
-            // unchecked range would index past it. Reject anything out of range.
+            // (DR15 / RFU). Reject a range reaching past the datarates the device is
+            // certified for with this radio.
+            let certified = R::certified_datarates(support, false);
             let dr_supported = r.max_data_rate() < NUM_DATARATES
-                && (r.min_data_rate()..=r.max_data_rate())
-                    .all(|c| (R::datarates()[c as usize]).is_some());
+                && (r.min_data_rate()..=r.max_data_rate()).all(|c| certified & (1u16 << c) != 0);
 
             if freq_valid && dr_supported {
                 self.set_channel(index as usize, Some(Channel::new_with_dr(freq, r)));
@@ -455,7 +456,10 @@ mod tests {
     fn reset_removes_channels_added_after_join() {
         let mut config = Configuration::new(Region::EU868);
         let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
-        assert_eq!(config.handle_new_channel(3, 867_100_000, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(3, 867_100_000, dr, ModulationSupport::LORA),
+            (true, true)
+        );
 
         config.reset();
 
@@ -470,8 +474,14 @@ mod tests {
     fn disabling_channel_keeps_coverage_for_enabled_channels() {
         let mut config = Configuration::new(Region::EU868);
         let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
-        assert_eq!(config.handle_new_channel(3, 867_100_000, dr), (true, true));
-        assert_eq!(config.handle_new_channel(4, 867_300_000, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(3, 867_100_000, dr, ModulationSupport::LORA),
+            (true, true)
+        );
+        assert_eq!(
+            config.handle_new_channel(4, 867_300_000, dr, ModulationSupport::LORA),
+            (true, true)
+        );
 
         let mut rng = ZeroRng;
         let (tx, _) = config.create_tx_config(&mut rng, DR::_5, &Frame::Data);
@@ -480,7 +490,7 @@ mod tests {
         assert_eq!(tx.rf.frequency, 868_300_000);
 
         // A NewChannelReq with frequency 0 disables the channel.
-        assert_eq!(config.handle_new_channel(3, 0, None), (true, true));
+        assert_eq!(config.handle_new_channel(3, 0, None, ModulationSupport::LORA), (true, true));
 
         // Disabling a channel must not reset coverage of the remaining channels.
         let (tx, _) = config.create_tx_config(&mut rng, DR::_5, &Frame::Data);
@@ -493,7 +503,10 @@ mod tests {
     fn disabling_last_unused_channel_restarts_remaining_coverage() {
         let mut config = Configuration::new(Region::EU868);
         let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
-        assert_eq!(config.handle_new_channel(3, 867_100_000, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(3, 867_100_000, dr, ModulationSupport::LORA),
+            (true, true)
+        );
 
         let mut rng = ZeroRng;
         for freq in [868_100_000, 868_300_000, 868_500_000] {
@@ -502,7 +515,7 @@ mod tests {
         }
 
         // Disable the only channel that has not been used yet.
-        assert_eq!(config.handle_new_channel(3, 0, None), (true, true));
+        assert_eq!(config.handle_new_channel(3, 0, None, ModulationSupport::LORA), (true, true));
 
         // Every remaining channel is already used, so the reduced set wraps
         // and starts a new cycle at channel 0.
@@ -518,7 +531,10 @@ mod tests {
             [867_100_000, 867_300_000, 867_500_000, 867_700_000].into_iter().enumerate()
         {
             let index = 3 + offset as u8;
-            assert_eq!(config.handle_new_channel(index, freq, dr), (true, true));
+            assert_eq!(
+                config.handle_new_channel(index, freq, dr, ModulationSupport::LORA),
+                (true, true)
+            );
         }
 
         let mut rng = SeqRng(0);
@@ -550,7 +566,10 @@ mod tests {
     fn data_rate_restricted_channel_is_not_selected() {
         let mut config = Configuration::new(Region::EU868);
         let dr = Some(DataRateRange::new_range(DR::_5, DR::_5));
-        assert_eq!(config.handle_new_channel(3, 867_100_000, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(3, 867_100_000, dr, ModulationSupport::LORA),
+            (true, true)
+        );
 
         // Force the first channel selection to channel 3.
         let mut rng = SeqRng(3);
@@ -588,9 +607,15 @@ mod tests {
         for index in NUM_CHANNELS_DYNAMIC..=u8::MAX {
             let mut config = Configuration::new(Region::EU868);
             // create path (freq != 0) must not panic and must NAK
-            assert_eq!(config.handle_new_channel(index, VALID_FREQ, dr), (false, false));
+            assert_eq!(
+                config.handle_new_channel(index, VALID_FREQ, dr, ModulationSupport::LORA),
+                (false, false)
+            );
             // disable path (freq == 0) must not panic and must NAK
-            assert_eq!(config.handle_new_channel(index, 0, dr), (false, false));
+            assert_eq!(
+                config.handle_new_channel(index, 0, dr, ModulationSupport::LORA),
+                (false, false)
+            );
         }
     }
 
@@ -612,7 +637,10 @@ mod tests {
         let mut config = Configuration::new(Region::EU868);
         let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
         let index = NUM_CHANNELS_DYNAMIC - 1;
-        assert_eq!(config.handle_new_channel(index, VALID_FREQ, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(index, VALID_FREQ, dr, ModulationSupport::LORA),
+            (true, true)
+        );
     }
 
     // NewChannelReq encodes the DR range in one byte; the high nibble (max DR) can be
@@ -625,7 +653,30 @@ mod tests {
         let dr = Some(DataRateRange::new_from_raw(0xFF));
         let mut config = Configuration::new(Region::EU868);
         // Must not panic; frequency is valid but the DR range is not supported.
-        assert_eq!(config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr), (true, false));
+        assert_eq!(
+            config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr, ModulationSupport::LORA),
+            (true, false)
+        );
+    }
+
+    // DR6 and DR7 are only usable when the radio also does FSK: a range
+    // reaching them is NAK'd on a LoRa-only radio.
+    #[test]
+    fn new_channel_data_rate_range_follows_the_radio_modulation_support() {
+        let fsk = ModulationSupport { fsk: true, lr_fhss: false };
+        for max in [DR::_6, DR::_7] {
+            let dr = Some(DataRateRange::new_range(DR::_0, max));
+            let mut config = Configuration::new(Region::EU868);
+            assert_eq!(
+                config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr, ModulationSupport::LORA),
+                (true, false)
+            );
+            assert_eq!(config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr, fsk), (true, true));
+        }
+        // LR-FHSS datarates need the radio to do LR-FHSS as well.
+        let dr = Some(DataRateRange::new_range(DR::_0, DR::_11));
+        let mut config = Configuration::new(Region::EU868);
+        assert_eq!(config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr, fsk), (true, false));
     }
 
     // A supported DR range is still accepted and creates the channel.
@@ -633,7 +684,10 @@ mod tests {
     fn new_channel_in_range_data_rate_is_accepted() {
         let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
         let mut config = Configuration::new(Region::EU868);
-        assert_eq!(config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr, ModulationSupport::LORA),
+            (true, true)
+        );
     }
 
     // The region's default channels come back without changing a
@@ -642,7 +696,10 @@ mod tests {
     fn enable_default_channels_keeps_dynamic_channel_configuration() {
         let mut config = Configuration::new(Region::EU868);
         let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
-        assert_eq!(config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr, ModulationSupport::LORA),
+            (true, true)
+        );
 
         let before = match &config.state {
             crate::region::State::EU868(plan) => {
@@ -680,7 +737,10 @@ mod tests {
     fn enable_default_channels_reenables_defaults() {
         let mut config = Configuration::new(Region::EU868);
         let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
-        assert_eq!(config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(VALID_INDEX, VALID_FREQ, dr, ModulationSupport::LORA),
+            (true, true)
+        );
         let mut mask = config.channel_mask_get();
         mask.set_channel(0, false);
         mask.set_channel(1, false);
@@ -699,7 +759,10 @@ mod tests {
     fn chmaskcntl6_enables_only_defined_channels() {
         let mut config = Configuration::new(Region::EU868);
         let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
-        assert_eq!(config.handle_new_channel(3, 867_100_000, dr), (true, true));
+        assert_eq!(
+            config.handle_new_channel(3, 867_100_000, dr, ModulationSupport::LORA),
+            (true, true)
+        );
 
         let mut mask = ChannelMask::<9>::default();
         let ch_mask = ChannelMask::<2>::new(&[0x00, 0x00]).unwrap();

@@ -711,6 +711,7 @@ impl Session {
                         payload.channel_index(),
                         payload.frequency().value(),
                         payload.data_rate_range().ok(),
+                        support,
                     );
 
                     let mut cmd = NewChannelAnsCreator::new();
@@ -1795,7 +1796,8 @@ mod tests {
         fsk_mac.region.handle_new_channel(
             3,
             867_100_000,
-            Some(lorawan::types::DataRateRange::new_range(DR::_0, DR::_11)),
+            Some(lorawan::types::DataRateRange::new_range(DR::_0, DR::_7)),
+            ModulationSupport { fsk: true, lr_fhss: false },
         );
         assert_eq!(fsk_mac.set_datarate(DR::_6), Ok(()));
         assert_eq!(fsk_mac.set_datarate(DR::_7), Ok(()));

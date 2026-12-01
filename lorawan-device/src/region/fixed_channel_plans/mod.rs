@@ -298,7 +298,13 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
         unreachable!()
     }
 
-    fn handle_new_channel(&mut self, _: u8, _: u32, _: Option<DataRateRange>) -> (bool, bool) {
+    fn handle_new_channel(
+        &mut self,
+        _: u8,
+        _: u32,
+        _: Option<DataRateRange>,
+        _: ModulationSupport,
+    ) -> (bool, bool) {
         unreachable!()
     }
 
