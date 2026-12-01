@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## Unreleased
 
+- Breaking: `RfConfig::bb` is now `RfConfig::modulation`, a `Modulation` that
+  is LoRa, FSK or LR-FHSS. A `PhyRxTx` implementation gets the LoRa parameters
+  with `rf.modulation.lora()`
+- Add `PhyRxTx::MODULATION_SUPPORT` (LoRa only by default) for a radio to
+  declare FSK and LR-FHSS support. A data rate is usable only when the radio
+  covers a whole RP002 data rate option of the region
+- Breaking: AS923 and EU433 no longer accept DR6 on a LoRa-only radio, since
+  DR6 is part of the DR0 to DR7 option, which also needs FSK (DR7)
 - A data rate set with `Device::set_datarate` (ADR disabled) is kept across
   joins, limited to what the default channels support. Enabling ADR again
   hands the data rate back to the network
