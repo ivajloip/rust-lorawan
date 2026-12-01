@@ -113,7 +113,7 @@ pub(crate) const DATARATES: [Option<Datarate>; NUM_DATARATES as usize] = [
     // DR6: RFU
     None,
     // DR7: FSK 50 kbps
-    Some(Datarate::fsk(230)),
+    Some(Datarate::fsk(250)),
     // DR8..DR14: RFU
     None,
     None,

@@ -1009,6 +1009,21 @@ mod tests {
         assert!(r.get_datarate(12).is_none());
     }
 
+    // RP002-1.0.3 Table 97: without a repeater DR7 (FSK) carries 250 bytes,
+    // like DR4 and DR5; with one it is limited to 230.
+    #[test]
+    #[cfg(feature = "region-in865")]
+    fn in865_fsk_max_payload_length() {
+        let r = Configuration::new(Region::IN865);
+        assert_eq!(r.get_datarate(7).unwrap().modulation, Modulation::Fsk);
+        assert_eq!(r.get_max_payload_length(DR::_7, false, false), 250);
+        assert_eq!(r.get_max_payload_length(DR::_7, true, false), 230);
+        assert_eq!(
+            r.get_max_payload_length(DR::_7, false, false),
+            r.get_max_payload_length(DR::_5, false, false)
+        );
+    }
+
     #[test]
     #[cfg(feature = "region-as923-1")]
     fn test_rx1_dr_offset_as923() {
