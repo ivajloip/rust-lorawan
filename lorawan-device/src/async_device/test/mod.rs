@@ -209,6 +209,7 @@ async fn join_accept_limits_application_datarate_to_default_channels() {
             2,
             923_600_000,
             Some(lorawan::types::DataRateRange::new_range(DR::_0, DR::_6)),
+            ModulationSupport { fsk: true, lr_fhss: false },
         ),
         (true, true)
     );
@@ -239,6 +240,7 @@ async fn join_accept_resets_mac_parameters() {
             3,
             867_100_000,
             Some(lorawan::types::DataRateRange::new_range(DR::_0, DR::_5)),
+            crate::radio::ModulationSupport::LORA,
         ),
         (true, true)
     );
