@@ -122,6 +122,14 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
     pub(crate) fn certified_datarates(support: ModulationSupport, rx: bool) -> u16 {
         R::certified_datarates(support, rx)
     }
+
+    pub(crate) fn supported_sets() -> &'static [u16] {
+        R::supported_sets()
+    }
+
+    pub(crate) fn satisfied_sets(support: ModulationSupport) -> u8 {
+        R::satisfied_sets(support)
+    }
 }
 
 pub(crate) trait DynamicChannelRegion: ChannelRegion {
