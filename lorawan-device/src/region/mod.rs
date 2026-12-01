@@ -109,15 +109,12 @@ pub(crate) trait ChannelRegion {
 
     /// The sets of datarates an end-device may implement, with minimum
     /// certification set first. Bit *n* of a set is DR*n*.
-    // Test-only consumer until a device user or the DUT queries it.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn supported_sets() -> &'static [u16];
 
     /// Which of the region's supported sets the given radio support
     /// satisfies. Returns a mask: bit *i* is set when every DR of set
     /// *i* is defined in the region table and its modulation is in the
     /// support set.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn satisfied_sets(support: ModulationSupport) -> u8 {
         let mut effective: u16 = 0;
         for (i, dr) in Self::datarates().iter().enumerate() {
@@ -558,6 +555,19 @@ impl Configuration {
     /// support: bit *n* of the result is DR*n* (`rx` for receive).
     pub(crate) fn certified_datarates(&self, support: ModulationSupport, rx: bool) -> u16 {
         region_static_dispatch!(self, certified_datarates, support, rx)
+    }
+
+    /// The sets of datarates an end-device in this region may implement,
+    /// minimum certification set first. Bit *n* of a set is DR*n*
+    pub fn supported_sets(&self) -> &'static [u16] {
+        region_static_dispatch!(self, supported_sets)
+    }
+
+    /// Which of the region's supported sets the given radio support
+    /// satisfies: bit *i* is set when every DR of set *i* is defined in
+    /// the region table and its modulation is in the support set.
+    pub fn satisfied_sets(&self, support: ModulationSupport) -> u8 {
+        region_static_dispatch!(self, satisfied_sets, support)
     }
 
     pub(crate) fn check_tx_power(&self, tx_power: u8) -> Option<Option<u8>> {

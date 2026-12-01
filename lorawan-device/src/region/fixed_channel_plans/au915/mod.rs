@@ -47,6 +47,14 @@ impl AU915 {
     pub fn certified_datarates(support: ModulationSupport, rx: bool) -> u16 {
         AU915Region::certified_datarates(support, rx)
     }
+
+    pub fn supported_sets() -> &'static [u16] {
+        AU915Region::supported_sets()
+    }
+
+    pub fn satisfied_sets(support: ModulationSupport) -> u8 {
+        AU915Region::satisfied_sets(support)
+    }
 }
 
 fn au915_default_freq(f: u32) -> bool {
