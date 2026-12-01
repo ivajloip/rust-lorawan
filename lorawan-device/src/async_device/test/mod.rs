@@ -191,13 +191,17 @@ async fn join_accept_resets_datarate_after_adr_is_enabled_again() {
 }
 
 #[tokio::test]
-#[should_panic]
 #[cfg(feature = "region-as923-1")]
 async fn join_accept_limits_application_datarate_to_default_channels() {
-    // TODO: DR6 requires also DR7 which is FSK
+    use crate::radio::ModulationSupport;
     use crate::region::{Configuration, Region};
 
-    let (radio, timer, mut device) = util::session_with_region(Configuration::new(Region::AS923_1));
+    // With FSK support the device certifies the AS923 DR0..DR7 set, so
+    // DR6 (LoRa) is usable on a channel the network adds.
+    let (radio, timer, mut device) = util::session_with_region_and_support(
+        Configuration::new(Region::AS923_1),
+        ModulationSupport { fsk: true, lr_fhss: false },
+    );
     // DR6 is only available on a channel the network added. The AS923 default
     // channels stop at DR5.
     assert_eq!(

@@ -46,6 +46,13 @@ pub trait PhyRxTx: Sized {
     /// Defaults to LoRa only, overriden by radio.
     const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
 
+    /// The modulation support of this radio instance.
+    ///
+    /// Defaults to [`Self::MODULATION_SUPPORT`].
+    fn modulation_support(&self) -> ModulationSupport {
+        Self::MODULATION_SUPPORT
+    }
+
     /// Transmit data buffer with the given transceiver configuration. The returned future
     /// should only complete once data have been transmitted.
     async fn tx(&mut self, config: TxConfig, buf: &[u8]) -> Result<u32, Self::PhyError>;

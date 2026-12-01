@@ -266,17 +266,21 @@ async fn maccommands_in_frmpayload() {
 }
 
 #[tokio::test]
-#[should_panic]
 #[cfg(feature = "region-as923-1")]
 /// The network adds a channel, moves the device to a data rate only that
 /// channel supports, then removes the channel. The device must still be able
 /// to send its next uplink.
 async fn uplink_after_only_channel_for_datarate_is_removed() {
-    // TODO: DR6 requires also DR7 which is FSK
+    use crate::radio::ModulationSupport;
     use crate::region::{Configuration, Region};
     use lorawan::types::DR;
 
-    let (radio, timer, device) = util::session_with_region(Configuration::new(Region::AS923_1));
+    // With FSK support the device certifies the AS923 DR0..DR7 set, so
+    // DR6 (LoRa) is usable on a channel the network adds.
+    let (radio, timer, device) = util::session_with_region_and_support(
+        Configuration::new(Region::AS923_1),
+        ModulationSupport { fsk: true, lr_fhss: false },
+    );
     let mut net = Net::new(radio, timer, device).await;
 
     // NewChannelReq: add channel 2 (923.6 MHz) with DR0..=DR6. The AS923
@@ -300,17 +304,21 @@ async fn uplink_after_only_channel_for_datarate_is_removed() {
 }
 
 #[tokio::test]
-#[should_panic]
 #[cfg(feature = "region-as923-1")]
 /// The network leaves a single channel enabled, then removes it. With no
 /// channel left the device must go back to its default channels and still be
 /// able to send its next uplink.
 async fn uplink_after_only_enabled_channel_is_removed() {
-    // TODO: DR6 requires also DR7 which is FSK
+    use crate::radio::ModulationSupport;
     use crate::region::{Configuration, Region};
     use lorawan::types::DR;
 
-    let (radio, timer, device) = util::session_with_region(Configuration::new(Region::AS923_1));
+    // With FSK support the device certifies the AS923 DR0..DR7 set, so
+    // DR6 (LoRa) is usable on a channel the network adds.
+    let (radio, timer, device) = util::session_with_region_and_support(
+        Configuration::new(Region::AS923_1),
+        ModulationSupport { fsk: true, lr_fhss: false },
+    );
     let mut net = Net::new(radio, timer, device).await;
 
     // NewChannelReq: add channel 2 (923.6 MHz) with DR0..=DR6.

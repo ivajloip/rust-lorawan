@@ -21,7 +21,15 @@ impl TestRadio {
                 window_configs: window_configs.clone(),
                 pending: pending.clone(),
             },
-            Self { rx, uplinks, window_configs, current_config: None, pending, snr: 0 },
+            Self {
+                rx,
+                uplinks,
+                window_configs,
+                current_config: None,
+                pending,
+                snr: 0,
+                modulation_support: ModulationSupport::LORA,
+            },
         )
     }
 
@@ -35,6 +43,11 @@ impl TestRadio {
 
     pub fn set_snr(&mut self, snr: i8) {
         self.snr = snr
+    }
+
+    pub fn with_modulation_support(mut self, support: ModulationSupport) -> Self {
+        self.modulation_support = support;
+        self
     }
 
     /// Return snr in a 6-bit scaled format as in DevStatusAns
@@ -63,6 +76,7 @@ pub struct TestRadio {
     rx: mpsc::Receiver<Msg>,
     pending: Arc<AtomicUsize>,
     snr: i8,
+    modulation_support: ModulationSupport,
 }
 
 impl PhyRxTx for TestRadio {
@@ -72,8 +86,11 @@ impl PhyRxTx for TestRadio {
 
     const ANTENNA_GAIN: i8 = 0;
 
-    // The test radio emulates LoRa only.
-    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
+    // The test radio emulates the modulation support configured on the
+    // instance (LoRa only by default).
+    fn modulation_support(&self) -> ModulationSupport {
+        self.modulation_support
+    }
 
     async fn tx(&mut self, config: TxConfig, buffer: &[u8]) -> Result<u32, Self::PhyError> {
         let length = buffer.len();
