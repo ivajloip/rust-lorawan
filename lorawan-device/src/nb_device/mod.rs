@@ -48,6 +48,7 @@ where
         radio: R,
         rng: RNG,
     ) -> Device<R, RNG, N, D, H> {
+        let modulation_support = radio.modulation_support();
         Device {
             state: State::default(),
             payload_dropped: false,
@@ -57,7 +58,7 @@ where
                 rng,
                 tx_buffer: RadioBuffer::new(),
                 retransmit_buffer: RadioBuffer::new(),
-                mac: Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN, R::MODULATION_SUPPORT),
+                mac: Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN, modulation_support),
                 downlink: Vec::new(),
             },
         }

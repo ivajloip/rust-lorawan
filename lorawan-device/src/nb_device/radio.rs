@@ -47,6 +47,13 @@ pub trait PhyRxTx {
     /// Defaults to LoRa only, overriden by radio.
     const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
 
+    /// The modulation support of this radio instance.
+    ///
+    /// Defaults to [`Self::MODULATION_SUPPORT`].
+    fn modulation_support(&self) -> ModulationSupport {
+        Self::MODULATION_SUPPORT
+    }
+
     fn get_mut_radio(&mut self) -> &mut Self;
 
     // we require mutability so we may decrypt in place
