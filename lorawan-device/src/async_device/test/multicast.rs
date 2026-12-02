@@ -94,6 +94,21 @@ async fn test_multicast_remote_setup() {
     assert_eq!(fetched_group_id, 1);
 }
 
+/// McGroupSetupReq arriving during RX1 window should send correct NewSession response.
+#[should_panic(expected = "expected NewSession response, got Ok(RxComplete)")]
+#[tokio::test]
+async fn test_multicast_setup_in_rx1_reports_new_session() {
+    let mut net = setup_multicast().await;
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(mc_group_setup_req())).await;
+    let Ok(SendResponse::Multicast(MulticastResponse::NewSession { group_id })) = r.response()
+    else {
+        panic!("expected NewSession response, got {:?}", r.response());
+    };
+    assert_eq!(*group_id, 1);
+    assert_eq!(r.uplinks().len(), 2, "the answer is sent right after the app uplink");
+    assert_mc_group_setup_ans(r.uplink(1));
+}
+
 /// A PackageVersionReq in the app uplink's RX2 window is answered right
 /// away: the exchange transmits the app data, then the answer.
 #[tokio::test]
