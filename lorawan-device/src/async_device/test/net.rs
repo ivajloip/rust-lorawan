@@ -158,6 +158,10 @@ where
                 last = self.timer.fire_most_recent().await;
                 if kind == TimerKind::Window {
                     self.radio.handle_timeout().await;
+                    // Give the device the same head start as after a frame,
+                    // so the next window's timer is armed before the next
+                    // frame is delivered.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 continue;
             }
