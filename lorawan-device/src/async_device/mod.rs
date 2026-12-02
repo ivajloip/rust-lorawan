@@ -603,13 +603,15 @@ where
     ///
     /// A package answer or downlink confirmation staged during the cycle is
     /// sent right away as a regular uplink with its own RX windows.
+    /// Cycle keeps track of the first response that application cares about.
     async fn run_uplink_cycle(
         &mut self,
         mut tx_config: radio::TxConfig,
         mut rx_windows: mac::RxWindows,
     ) -> Result<mac::Response, Error<R::PhyError>> {
+        let mut reported: Option<mac::Response> = None;
         loop {
-            let response = loop {
+            let cycle = loop {
                 // Transmit the (possibly replaced) frame
                 let ms = self
                     .radio
@@ -657,9 +659,16 @@ where
                     }
                 }
             };
+            // Keep track of an earlier response
+            reported = match (reported, cycle) {
+                (None, mac::Response::NoUpdate) => None,
+                (None, cycle) => Some(cycle),
+                (reported, mac::Response::NoUpdate) => reported,
+                (reported, _) => reported,
+            };
             // A staged package answer or immediate ACK is sent right away.
             if !(self.mac.has_pending_package_answer() || self.mac.has_pending_immediate_ack()) {
-                return Ok(response);
+                return Ok(reported.unwrap_or(mac::Response::NoUpdate));
             }
             let empty = SendData { data: &[], fport: 0, confirmed: false };
             let (forced_tx, forced_rx, _fcnt_up) =

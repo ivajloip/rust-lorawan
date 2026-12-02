@@ -95,7 +95,6 @@ async fn test_multicast_remote_setup() {
 }
 
 /// McGroupSetupReq arriving during RX1 window should send correct NewSession response.
-#[should_panic(expected = "expected NewSession response, got Ok(RxComplete)")]
 #[tokio::test]
 async fn test_multicast_setup_in_rx1_reports_new_session() {
     let mut net = setup_multicast().await;
