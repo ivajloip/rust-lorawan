@@ -111,19 +111,32 @@ pub(crate) trait ChannelRegion {
     /// certification set first. Bit *n* of a set is DR*n*.
     fn supported_sets() -> &'static [u16];
 
+    /// Bit *n* is DR*n*: the datarates the region defines and whose
+    /// modulation the given support covers (`rx` for receive).
+    fn effective_datarates(support: ModulationSupport, rx: bool) -> u16 {
+        Self::datarates()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, dr)| {
+                dr.as_ref()
+                    .filter(|dr| {
+                        if rx {
+                            support.supports_rx(dr.modulation)
+                        } else {
+                            support.supports(dr.modulation)
+                        }
+                    })
+                    .map(|_| 1u16 << i)
+            })
+            .sum()
+    }
+
     /// Which of the region's supported sets the given radio support
     /// satisfies. Returns a mask: bit *i* is set when every DR of set
     /// *i* is defined in the region table and its modulation is in the
     /// support set.
     fn satisfied_sets(support: ModulationSupport) -> u8 {
-        let mut effective: u16 = 0;
-        for (i, dr) in Self::datarates().iter().enumerate() {
-            if let Some(dr) = dr
-                && support.supports(dr.modulation)
-            {
-                effective |= 1 << i;
-            }
-        }
+        let effective = Self::effective_datarates(support, false);
         let mut out: u8 = 0;
         for (i, set) in Self::supported_sets().iter().enumerate() {
             if set & !effective == 0 {
@@ -139,20 +152,8 @@ pub(crate) trait ChannelRegion {
     ///
     /// With `rx` the receive capability is used: LR-FHSS is uplink-only,
     /// so it is never receivable.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn certified_datarates(support: ModulationSupport, rx: bool) -> u16 {
-        let mut effective: u16 = 0;
-        for (i, dr) in Self::datarates().iter().enumerate() {
-            let Some(dr) = dr else { continue };
-            let ok = if rx {
-                support.supports_rx(dr.modulation)
-            } else {
-                support.supports(dr.modulation)
-            };
-            if ok {
-                effective |= 1 << i;
-            }
-        }
+        let effective = Self::effective_datarates(support, rx);
         // The sets are nested, so the union of the satisfied sets is the
         // highest one: the device's certified datarate set.
         let mut out: u16 = 0;
@@ -552,8 +553,11 @@ impl Configuration {
     }
 
     /// The datarates the device is certified for with the given radio
-    /// support: bit *n* of the result is DR*n* (`rx` for receive).
-    pub(crate) fn certified_datarates(&self, support: ModulationSupport, rx: bool) -> u16 {
+    /// support: bit *n* of the result is DR*n* (`rx` for receive). A
+    /// datarate the radio can do but that lies above the highest satisfied
+    /// set is not usable, so this is the set the application may actually
+    /// use.
+    pub fn certified_datarates(&self, support: ModulationSupport, rx: bool) -> u16 {
         region_static_dispatch!(self, certified_datarates, support, rx)
     }
 
