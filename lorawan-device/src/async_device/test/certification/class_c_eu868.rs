@@ -55,3 +55,25 @@ async fn eu868_class_c_confirmed_tx_periodicity_in_retransmit_wait_is_acked() {
     assert!(!dl.is_confirmed(), "the ACK is an unconfirmed uplink");
     assert_eq!(dl.f_port(), None, "an ACK-only uplink has no FPort");
 }
+
+/// A certification answer staged in RXC is sent right away, before the next
+/// command arrives. Each DutVersionsReq gets its own answer uplink.
+#[cfg(feature = "class-c")]
+#[should_panic]
+#[tokio::test]
+async fn eu868_class_c_cert_answers_in_rxc_are_sent_right_away() {
+    let (radio, timer, mut device) =
+        util::session_with_region(crate::region::EU868::new_eu868().into());
+    device.enable_class_c();
+    let mut net = Net::new(radio, timer, device).await;
+    // An uplink first, which leaves the radio in RXC.
+    net.exchange(&[1, 2, 3], 3, false, ExchangeAction::none()).await.expect_rx_complete();
+
+    let r = net.listen(vec![Pkt::cp_cmd("7F"), Pkt::cp_cmd("7F"), Pkt::app(1, &[9])]).await;
+    r.expect_downlink_received();
+    assert_eq!(r.uplinks().len(), 2, "one DutVersionsAns uplink per DutVersionsReq");
+    for uplink in r.uplinks() {
+        let mut uplink = uplink.clone();
+        assert_eq!(util::decrypt_uplink(&mut uplink).f_port(), Some(224));
+    }
+}

@@ -217,3 +217,21 @@ async fn test_multicast_setup_expired_reports_session_expired() {
         r.response()
     );
 }
+
+/// Answers to requests that report nothing to the application are sent right
+/// away during the listen too, one uplink per request, and do not wait for a
+/// later frame.
+#[should_panic]
+#[tokio::test]
+async fn test_multicast_silent_answers_sent_right_away_in_listen() {
+    let mut net = setup_multicast().await;
+    let package_version_req = || Pkt::app(MC_PORT, &[0x00]);
+    let r = net.listen(vec![package_version_req(), package_version_req(), Pkt::app(1, &[9])]).await;
+    r.expect_downlink_received();
+    assert_eq!(r.uplinks().len(), 2, "one answer uplink per PackageVersionReq");
+    for uplink in r.uplinks() {
+        assert_multicast_answer(uplink, |msg| {
+            assert!(matches!(msg, UplinkRemoteSetup::PackageVersionAns(_)));
+        });
+    }
+}
