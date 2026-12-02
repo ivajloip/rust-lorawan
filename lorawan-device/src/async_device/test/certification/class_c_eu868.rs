@@ -59,7 +59,6 @@ async fn eu868_class_c_confirmed_tx_periodicity_in_retransmit_wait_is_acked() {
 /// A certification answer staged in RXC is sent right away, before the next
 /// command arrives. Each DutVersionsReq gets its own answer uplink.
 #[cfg(feature = "class-c")]
-#[should_panic]
 #[tokio::test]
 async fn eu868_class_c_cert_answers_in_rxc_are_sent_right_away() {
     let (radio, timer, mut device) =

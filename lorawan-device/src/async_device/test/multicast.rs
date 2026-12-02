@@ -221,7 +221,6 @@ async fn test_multicast_setup_expired_reports_session_expired() {
 /// Answers to requests that report nothing to the application are sent right
 /// away during the listen too, one uplink per request, and do not wait for a
 /// later frame.
-#[should_panic]
 #[tokio::test]
 async fn test_multicast_silent_answers_sent_right_away_in_listen() {
     let mut net = setup_multicast().await;

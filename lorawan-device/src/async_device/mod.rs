@@ -1106,7 +1106,7 @@ where
                 &rx_config.rf,
                 &self.handler,
             )?;
-            let Some(response) = Self::handle_mac_response(
+            let response = Self::handle_mac_response(
                 #[cfg(feature = "certification")]
                 &mut self.override_periodicity,
                 #[cfg(feature = "class-c")]
@@ -1120,12 +1120,8 @@ where
                 mac_response,
                 Some(rx_config),
             )
-            .await?
-            else {
-                continue;
-            };
-            // A confirmed downlink's ACK and a staged package answer are
-            // sent right away, as a regular uplink with its own RX windows.
+            .await?;
+            // Handle pending ACKs or staged package answers as regular uplinks
             if self.mac.has_pending_immediate_ack() || self.mac.has_pending_package_answer() {
                 let empty = SendData { data: &[], fport: 0, confirmed: false };
                 let (tx_config, rx_windows, _fcnt_up) =
@@ -1144,6 +1140,9 @@ where
                 // [`take_downlink`](Self::take_downlink).
                 let _ = self.run_uplink_cycle(tx_config, rx_windows).await?;
             }
+            let Some(response) = response else {
+                continue;
+            };
             return Ok(response.into());
         }
     }
