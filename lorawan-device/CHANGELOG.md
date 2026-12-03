@@ -38,6 +38,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Add NbTrans automatic retransmission handling in `async_device` and
   `nb_device`. Confirmed uplinks wait `RETRANSMIT_TIMEOUT` before each repeat
   and before reporting `NoAck`, so `send()` returns later when no ACK arrives
+- Breaking: `async_device::Timer` methods take `&self`; `at` and `delay_ms`
+  return `impl Future` instead of being `async fn`
+- Add `async_device::Timer::now_ms`: the monotonic milliseconds since the
+  timer was created, or `None` when the timer keeps no clock
 
 ## [v0.12.1]
 
