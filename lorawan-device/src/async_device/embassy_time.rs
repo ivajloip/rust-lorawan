@@ -24,11 +24,11 @@ impl Timer for EmbassyTimer {
         self.start = Instant::now();
     }
 
-    async fn at(&mut self, millis: u64) {
+    async fn at(&self, millis: u64) {
         embassy_time::Timer::at(self.start + Duration::from_millis(millis)).await
     }
 
-    async fn delay_ms(&mut self, millis: u64) {
+    async fn delay_ms(&self, millis: u64) {
         embassy_time::Timer::after_millis(millis).await
     }
 }
