@@ -26,6 +26,16 @@ pub trait Timer {
 
     /// Delay for millis milliseconds
     fn delay_ms(&self, millis: u64) -> impl Future<Output = ()>;
+
+    /// Milliseconds since the timer was created, used as a monotonic
+    /// clock for the duty-cycle budgets, if the timer keeps one.
+    ///
+    /// Not affected by [`Self::reset`].
+    /// Without a clock the duty-cycle waits are handed to the application,
+    /// instead of being budgeted.
+    fn now_ms(&self) -> impl Future<Output = Option<u64>> {
+        async { None }
+    }
 }
 
 /// An asynchronous radio implementation that can transmit and receive data.

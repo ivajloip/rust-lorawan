@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -26,6 +26,7 @@ impl TestTimer {
         let tx = Arc::new(Mutex::new(HashMap::new()));
         let (armed_count, armed_count_rx) = watch::channel(0);
         let kind = Arc::new(AtomicBool::new(true));
+        let clock = Arc::new(AtomicU64::new(0));
         (
             TimerChannel {
                 tx: tx.clone(),
@@ -33,7 +34,7 @@ impl TestTimer {
                 pending,
                 kind: kind.clone(),
             },
-            Self { tx, armed_count, kind },
+            Self { tx, armed_count, kind, clock },
         )
     }
 }
@@ -42,6 +43,8 @@ pub struct TestTimer {
     armed_count: watch::Sender<usize>,
     kind: Arc<AtomicBool>,
     tx: Arc<Mutex<HashMap<usize, mpsc::Sender<()>>>>,
+    /// The virtual monotonic clock (ms).
+    clock: Arc<AtomicU64>,
 }
 
 impl TestTimer {
@@ -69,6 +72,10 @@ impl Timer for TestTimer {
 
     async fn delay_ms(&self, _millis: u64) {
         self.create_channel_and_await(TimerKind::Delay).await;
+    }
+
+    async fn now_ms(&self) -> Option<u64> {
+        Some(self.clock.load(Ordering::SeqCst))
     }
 }
 
