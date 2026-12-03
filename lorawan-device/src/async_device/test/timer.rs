@@ -45,7 +45,7 @@ pub struct TestTimer {
 }
 
 impl TestTimer {
-    async fn create_channel_and_await(&mut self, kind: TimerKind) {
+    async fn create_channel_and_await(&self, kind: TimerKind) {
         self.kind.store(kind == TimerKind::Window, Ordering::SeqCst);
         let (tx, mut rx) = mpsc::channel(1);
         {
@@ -63,11 +63,11 @@ impl TestTimer {
 impl Timer for TestTimer {
     fn reset(&mut self) {}
 
-    async fn at(&mut self, _millis: u64) {
+    async fn at(&self, _millis: u64) {
         self.create_channel_and_await(TimerKind::Window).await;
     }
 
-    async fn delay_ms(&mut self, _millis: u64) {
+    async fn delay_ms(&self, _millis: u64) {
         self.create_channel_and_await(TimerKind::Delay).await;
     }
 }

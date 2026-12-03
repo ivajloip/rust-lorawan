@@ -21,10 +21,10 @@ pub trait Timer {
     fn reset(&mut self);
 
     /// Wait until millis milliseconds after reset has passed
-    async fn at(&mut self, millis: u64);
+    async fn at(&self, millis: u64);
 
     /// Delay for millis milliseconds
-    async fn delay_ms(&mut self, millis: u64);
+    async fn delay_ms(&self, millis: u64);
 }
 
 /// An asynchronous radio implementation that can transmit and receive data.
