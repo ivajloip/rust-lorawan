@@ -1,3 +1,5 @@
+use core::future::Future;
+
 pub use crate::radio::{ModulationSupport, RfConfig, RxConfig, RxMode, RxQuality, TxConfig};
 
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
@@ -16,15 +18,14 @@ pub enum RxStatus {
 
 /// An asynchronous timer that allows the state machine to await
 /// between RX windows.
-#[allow(async_fn_in_trait)]
 pub trait Timer {
     fn reset(&mut self);
 
     /// Wait until millis milliseconds after reset has passed
-    async fn at(&self, millis: u64);
+    fn at(&self, millis: u64) -> impl Future<Output = ()>;
 
     /// Delay for millis milliseconds
-    async fn delay_ms(&self, millis: u64);
+    fn delay_ms(&self, millis: u64) -> impl Future<Output = ()>;
 }
 
 /// An asynchronous radio implementation that can transmit and receive data.
