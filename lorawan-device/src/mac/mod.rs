@@ -170,7 +170,8 @@ pub(crate) struct Mac {
     /// 1.0.4 join anti-replay counters; `None` keeps the 1.0.2 behavior (random
     /// DevNonce, no JoinNonce check). Set only when a persistent store backs them.
     identity: Option<PersistentIdentity>,
-    /// The uplink scheduler, owning the pending package answers and the join backoff.
+    /// The uplink scheduler, keeping track of the join airtime budget and
+    /// storing the pending package answers.
     scheduler: scheduler::Scheduler,
     #[cfg(feature = "certification")]
     certification: certification::Certification,

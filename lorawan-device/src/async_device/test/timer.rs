@@ -33,6 +33,7 @@ impl TestTimer {
                 armed_count: armed_count_rx,
                 pending,
                 kind: kind.clone(),
+                clock: clock.clone(),
             },
             Self { tx, armed_count, kind, clock },
         )
@@ -85,9 +86,15 @@ pub struct TimerChannel {
     kind: Arc<AtomicBool>,
     pending: Arc<AtomicUsize>,
     tx: Arc<Mutex<HashMap<usize, mpsc::Sender<()>>>>,
+    /// The virtual monotonic clock (ms).
+    clock: Arc<AtomicU64>,
 }
 
 impl TimerChannel {
+    /// Advance the virtual monotonic clock by `millis` ms.
+    pub fn advance_ms(&self, millis: u64) {
+        self.clock.fetch_add(millis, Ordering::SeqCst);
+    }
     pub async fn fire_most_recent(&self) -> usize {
         // Don't let the timeout overtake an injected frame.
         let start = Instant::now();

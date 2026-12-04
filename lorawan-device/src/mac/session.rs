@@ -1285,6 +1285,30 @@ mod tests {
     }
 
     #[test]
+    fn join_is_refused_while_the_join_phase_budget_is_exhausted() {
+        use crate::nvm::PersistentIdentity;
+        let mut mac = eu868_mac();
+        mac.set_identity(PersistentIdentity::default());
+
+        // Exhaust the phase 0 join budget (36 s per hour).
+        mac.scheduler.account_join_budget(36_000, Some(0));
+
+        let credentials = crate::mac::NetworkCredentials::new(
+            crate::AppEui::from([0u8; 8]),
+            crate::DevEui::from([0u8; 8]),
+            crate::AppKey::from(crate::test_util::get_key()),
+        );
+        let mut buf: RadioBuffer<256> = RadioBuffer::new();
+        let err = mac
+            .join_otaa::<_, 256>(&mut SeqRng(0), credentials, &mut buf, Some(1_000))
+            .unwrap_err();
+        assert!(matches!(err, crate::mac::Error::DutyCycleBackoff { remaining_ms: 3_599_000 }));
+        // The refusal consumed no DevNonce and left the state untouched.
+        assert_eq!(mac.identity().unwrap().dev_nonce, 0);
+        assert!(matches!(mac.state, crate::mac::State::Unjoined));
+    }
+
+    #[test]
     fn link_adr_req_zero_nb_trans_restores_default() {
         let mut mac = eu868_mac();
         mac.set_session(session());

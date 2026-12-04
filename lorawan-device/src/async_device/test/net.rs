@@ -85,6 +85,11 @@ where
         Self { radio, timer, device: Some(device), fcnt_down, keys }
     }
 
+    /// The timer channel, for advancing the virtual clock.
+    pub fn timer(&self) -> &TimerChannel {
+        &self.timer
+    }
+
     /// The device under test.
     pub fn device(&mut self) -> &mut Device<S, G, H> {
         self.device.as_mut().expect("device not in use")
