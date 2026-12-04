@@ -187,6 +187,9 @@ async fn replayed_join_accept_rejected() {
     let identity = store.identity();
     assert_eq!((identity.dev_nonce, identity.last_join_nonce), (2, nonce(5)));
 
+    // The retransmission interval of the failed attempt elapses.
+    net.timer().advance_ms(30_000);
+
     // A fresh accept with a LOWER JoinNonce is accepted: 1.0.4 servers guarantee only
     // non-repetition, not monotonicity, so anything different from the last must pass.
     assert_eq!(join(&mut net, 3).await, 2);

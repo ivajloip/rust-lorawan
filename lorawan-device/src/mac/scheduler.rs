@@ -1,23 +1,104 @@
-/// The uplink scheduler.
+/// Uplink scheduler.
 ///
-/// Owns the pending package answers in order of priority:
+/// Keeps track of the TS001 §7 join airtime budget and the retransmission
+/// interval.
+///
+/// Also acts as storage for the pending package answers:
 /// - certification (FPort 224)
 /// - multicast setup answer (FPort 200).
 ///
-/// A pending answer is sent on the next uplink, replacing the requested
-/// application data.
+/// Answers are sent right away, in priority order, as their own uplink. If
+/// one is still pending when the application sends data, it replaces the
+/// data.
+use rand_core::RngCore;
+
 pub(crate) struct Scheduler {
-    /// The staged certification answer.
+    /// Join-cycle state (TS001 §7).
+    join: Option<JoinBudget>,
+    /// Staged certification answer.
     #[cfg(feature = "certification")]
     certification: Option<heapless::Vec<u8, 256>>,
-    /// The staged multicast setup answers.
+    /// Staged multicast setup answers.
     #[cfg(feature = "multicast")]
     multicast_setup: Option<heapless::Vec<u8, 256>>,
 }
 
+const HOUR_MS: u64 = 3_600_000;
+
+// TS001 §7 Table 56:
+// the first hour (1 %) and the next ten hours (0.1 %) both allow 36 s.
+const JOIN_PHASE_CAP_MS: u32 = 36_000;
+// Then 0.01 % per 24 h day.
+const JOIN_DAY_CAP_MS: u32 = 8_700;
+
+/// Join-cycle state (TS001 §7): airtime of the current Table 56 phase and
+/// the retransmission interval of a failed attempt.
+#[derive(Debug)]
+struct JoinBudget {
+    /// Timestamp (ms) of the first join attempt.
+    t0: Option<u64>,
+    /// Current phase: 0 (first hour), 1 (hours 1..11), then one per day.
+    phase: u32,
+    /// Airtime accrued in the current phase.
+    toa_ms: u32,
+    /// Start (ms) of the last attempt that got no JoinAccept.
+    failed_at: Option<u64>,
+    /// Random 5..30 s retransmission interval for that attempt, drawn
+    /// once and then stable.
+    interval_ms: Option<u32>,
+}
+
+impl JoinBudget {
+    fn new(t0: Option<u64>) -> Self {
+        Self { t0, phase: 0, toa_ms: 0, failed_at: None, interval_ms: None }
+    }
+
+    fn clear_retry(&mut self) {
+        self.failed_at = None;
+        self.interval_ms = None;
+    }
+
+    /// Phase cap in ms.
+    fn cap_ms(phase: u32) -> u32 {
+        match phase {
+            0 | 1 => JOIN_PHASE_CAP_MS,
+            _ => JOIN_DAY_CAP_MS,
+        }
+    }
+
+    /// Phase index for an elapsed time since `t0`.
+    fn phase_of(elapsed_ms: u64) -> u32 {
+        let hours = elapsed_ms / HOUR_MS;
+        match hours {
+            0 => 0,
+            1..11 => 1,
+            _ => 2 + ((hours - 11) / 24) as u32,
+        }
+    }
+
+    /// Absolute end of the given phase.
+    fn phase_end(t0: u64, phase: u32) -> u64 {
+        match phase {
+            0 => t0 + HOUR_MS,
+            1 => t0 + 11 * HOUR_MS,
+            _ => t0 + (35 + 24 * (phase as u64 - 2)) * HOUR_MS,
+        }
+    }
+
+    fn credit(&mut self, now_ms: Option<u64>) {
+        if let (Some(t0), Some(now)) = (self.t0, now_ms) {
+            let phase = Self::phase_of(now.saturating_sub(t0));
+            if phase != self.phase {
+                self.phase = phase;
+                self.toa_ms = 0;
+            }
+        }
+    }
+}
 impl Scheduler {
     pub fn new() -> Self {
         Self {
+            join: None,
             #[cfg(feature = "certification")]
             certification: None,
             #[cfg(feature = "multicast")]
@@ -65,33 +146,109 @@ impl Scheduler {
         self.multicast_setup.take()
     }
 
-    /// Drop the pending package answers; the session is being reset.
-    #[cfg(feature = "certification")]
+    /// Drop the pending package answers on a session reset.
+    /// Join budget survives, it is device state, not session state.
+    #[cfg(any(test, feature = "certification"))]
     pub(crate) fn reset(&mut self) {
-        *self = Self::new()
+        #[cfg(feature = "certification")]
+        self.certification.take();
+        #[cfg(feature = "multicast")]
+        self.multicast_setup.take();
+        if let Some(join) = self.join.as_mut() {
+            join.clear_retry();
+        }
     }
-    // TODO: Implement backoff logic based on TS001 §7
-    pub(crate) fn start_join_cycle(&mut self) {}
-    pub(crate) fn complete_join(&mut self) {}
-    pub(crate) fn record_join_failure(&mut self, _now_ms: Option<u64>) {}
-    pub(crate) fn account_join_budget(&mut self, _toa_ms: u32, _now_ms: Option<u64>) {}
-    pub(crate) fn join_wait_ms(&mut self, _toa_ms: u32, _now_ms: Option<u64>) -> Option<u32> {
-        None
+
+    /// Account the airtime of an attempted Join-Request, creating the ledger on first use.
+    pub(crate) fn account_join_budget(&mut self, toa_ms: u32, now_ms: Option<u64>) {
+        let join = self.join.get_or_insert_with(|| JoinBudget::new(now_ms));
+        if join.t0.is_none() {
+            join.t0 = now_ms;
+        }
+        // Roll over to a new phase if the clock crossed a phase boundary.
+        join.credit(now_ms);
+        join.toa_ms = join.toa_ms.saturating_add(toa_ms);
     }
-    pub(crate) fn join_retry_wait_ms<RNG: rand_core::RngCore>(
+
+    /// Wait time (ms) until `toa_ms` of join airtime fits the Table 56
+    /// budget.
+    /// `None` means the transmission may start now (or no join airtime has
+    /// been accrued yet).
+    pub(crate) fn join_wait_ms(&mut self, toa_ms: u32, now_ms: Option<u64>) -> Option<u32> {
+        let join = self.join.as_mut()?;
+        if let (Some(t0), Some(now)) = (join.t0, now_ms) {
+            // Roll over to a new phase if the clock crossed a phase boundary.
+            join.credit(now_ms);
+            let phase = JoinBudget::phase_of(now.saturating_sub(t0));
+            if join.toa_ms.saturating_add(toa_ms) <= JoinBudget::cap_ms(phase) {
+                return None;
+            }
+            return Some((JoinBudget::phase_end(t0, phase) - now) as u32);
+        }
+        // No clock: assume the day cap, and wait a full day once it is
+        // exceeded.
+        if join.toa_ms.saturating_add(toa_ms) <= JOIN_DAY_CAP_MS {
+            None
+        } else {
+            Some(24 * HOUR_MS as u32)
+        }
+    }
+
+    /// Join completed: the join-cycle state is done.
+    pub(crate) fn complete_join(&mut self) {
+        self.join = None;
+    }
+
+    /// Last join attempt got no JoinAccept: this starts the retransmission
+    /// interval. Only while a join cycle is running.
+    pub(crate) fn record_join_failure(&mut self, now_ms: Option<u64>) {
+        if let Some(join) = self.join.as_mut() {
+            join.failed_at = now_ms;
+            join.interval_ms = None;
+        }
+    }
+
+    /// A new join cycle starts: the retransmission interval of the failed
+    /// attempt no longer applies.
+    pub(crate) fn start_join_cycle(&mut self) {
+        if let Some(join) = self.join.as_mut() {
+            join.clear_retry();
+        }
+    }
+
+    /// Wait (ms) before a retransmitted Join-Request may go on the air:
+    /// the 5..30 s interval from the last failed attempt, drawn once and
+    /// then stable.
+    pub(crate) fn join_retry_wait_ms<RNG: RngCore>(
         &mut self,
-        _rng: &mut RNG,
-        _now_ms: Option<u64>,
+        rng: &mut RNG,
+        now_ms: Option<u64>,
     ) -> Option<u32> {
-        None
+        let join = self.join.as_mut()?;
+        let (Some(at), Some(now)) = (join.failed_at, now_ms) else {
+            return None;
+        };
+        if join.interval_ms.is_none() {
+            // 5..30 s, the modulo bias is negligible for a duty-cycle interval.
+            join.interval_ms = Some(5_000 + rng.next_u32() % 25_000);
+        }
+        let until = at.saturating_add(join.interval_ms.unwrap() as u64);
+        if now >= until {
+            join.clear_retry();
+            return None;
+        }
+        Some((until - now) as u32)
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::Scheduler;
+    #[cfg(any(feature = "certification", feature = "multicast"))]
     use heapless::Vec;
+    use rand_core::{Error as RandError, RngCore};
 
+    #[cfg(any(feature = "certification", feature = "multicast"))]
     fn answer(bytes: &[u8]) -> Vec<u8, 256> {
         Vec::from_slice(bytes).unwrap()
     }
@@ -138,5 +295,95 @@ mod test {
         assert!(scheduler.take_due_certification().is_none());
         #[cfg(feature = "multicast")]
         assert!(scheduler.take_due_multicast_setup().is_none());
+    }
+
+    const HOUR: u64 = 3_600_000;
+
+    #[test]
+    fn phase1_extends_to_hour11() {
+        let mut scheduler = Scheduler::new();
+        scheduler.account_join_budget(1_000, Some(0)); // t0 = 0
+        // Hour 10 is still phase 1: the 36 s cap applies, not the 8.7 s day cap.
+        assert_eq!(scheduler.join_wait_ms(30_000, Some(10 * HOUR)), None);
+    }
+
+    #[test]
+    fn join_budget_follows_the_table56_phases() {
+        let mut scheduler = Scheduler::new();
+        // Phase 0 (first hour): 36 s cap.
+        scheduler.account_join_budget(30_000, Some(0));
+        assert_eq!(scheduler.join_wait_ms(5_000, Some(0)), None);
+        assert_eq!(scheduler.join_wait_ms(7_000, Some(0)), Some(HOUR as u32));
+        // Phase 1 (hours 1..11): a fresh 36 s cap.
+        assert_eq!(scheduler.join_wait_ms(30_000, Some(HOUR)), None);
+        // Day phases (from hour 11): 8.7 s per 24 h.
+        scheduler.account_join_budget(8_000, Some(11 * HOUR));
+        assert_eq!(scheduler.join_wait_ms(1_000, Some(11 * HOUR)), Some(24 * HOUR as u32));
+        // Still the same day phase an hour later.
+        assert!(scheduler.join_wait_ms(8_000, Some(12 * HOUR)).is_some());
+        // A new day phase starts at hour 35.
+        scheduler.account_join_budget(1_000, Some(35 * HOUR));
+        assert_eq!(scheduler.join_wait_ms(7_000, Some(35 * HOUR)), None);
+    }
+
+    // A deterministic LCG with the PCG constants.
+    // https://en.wikipedia.org/wiki/Permuted_congruential_generator
+    struct SeqRng(u64);
+    impl RngCore for SeqRng {
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn fill_bytes(&mut self, _bytes: &mut [u8]) {}
+        fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> core::result::Result<(), RandError> {
+            self.fill_bytes(bytes);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_join_retransmission_interval_is_5_to_30_s_and_stable() {
+        let mut scheduler = Scheduler::new();
+        scheduler.account_join_budget(100, Some(0)); // a join cycle is running
+        scheduler.record_join_failure(Some(1_000));
+        let mut rng = SeqRng(42);
+        let wait = scheduler.join_retry_wait_ms(&mut rng, Some(1_000));
+        assert!(wait.is_some_and(|w| (5_000..30_000).contains(&w)));
+        // Stable: the same interval, one ms later.
+        let wait2 = scheduler.join_retry_wait_ms(&mut rng, Some(1_001));
+        assert_eq!(wait2, wait.map(|w| w - 1));
+        // It elapses.
+        let elapsed = scheduler.join_retry_wait_ms(&mut rng, Some(31_000));
+        assert_eq!(elapsed, None);
+        // No more interval after it has elapsed.
+        assert_eq!(scheduler.join_retry_wait_ms(&mut rng, Some(40_000)), None);
+    }
+
+    #[test]
+    fn a_successful_join_starts_a_fresh_join_budget() {
+        let mut scheduler = Scheduler::new();
+        scheduler.account_join_budget(36_000, Some(0));
+        assert!(scheduler.join_wait_ms(1_000, Some(0)).is_some());
+        scheduler.complete_join();
+        assert_eq!(scheduler.join_wait_ms(30_000, Some(0)), None);
+    }
+
+    #[test]
+    fn the_join_ledger_survives_a_session_reset() {
+        let mut scheduler = Scheduler::new();
+        scheduler.account_join_budget(35_000, Some(0));
+        scheduler.reset();
+        assert!(scheduler.join_wait_ms(2_000, Some(0)).is_some());
+    }
+
+    #[test]
+    fn the_join_budget_without_a_clock_uses_the_day_cap() {
+        let mut scheduler = Scheduler::new();
+        scheduler.account_join_budget(1_000, None);
+        assert_eq!(scheduler.join_wait_ms(7_000, None), None);
+        assert_eq!(scheduler.join_wait_ms(8_000, None), Some(24 * HOUR as u32));
     }
 }
