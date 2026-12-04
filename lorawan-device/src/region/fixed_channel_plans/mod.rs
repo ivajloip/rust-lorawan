@@ -54,9 +54,12 @@ impl From<Subband> for usize {
 #[derive(Clone)]
 pub(crate) struct FixedChannelPlan<F: FixedChannelRegion> {
     channel_mask: ChannelMask<9>,
-    channel_selector: ChannelSelector,
+    data_channel_selector: ChannelSelector,
     _fixed_channel_region: PhantomData<F>,
     join_channels: JoinChannels,
+    /// Selection snapshot, restored on a backoff refusal so no walk step
+    /// is consumed.
+    join_snapshot: Option<JoinChannels>,
 
     frequency_valid: fn(u32) -> bool,
 }
@@ -65,9 +68,10 @@ impl<F: FixedChannelRegion> FixedChannelPlan<F> {
     pub fn new(freq_fn: fn(u32) -> bool) -> Self {
         Self {
             channel_mask: Default::default(),
-            channel_selector: Default::default(),
+            data_channel_selector: Default::default(),
             _fixed_channel_region: Default::default(),
             join_channels: Default::default(),
+            join_snapshot: None,
             frequency_valid: freq_fn,
         }
     }
@@ -112,7 +116,8 @@ pub(crate) trait FixedChannelRegion: ChannelRegion {
 impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
     fn reset(&mut self) {
         self.channel_mask = Default::default();
-        self.channel_selector = Default::default();
+        self.data_channel_selector = Default::default();
+        self.join_snapshot = None;
     }
 
     fn start_join_cycle(&mut self) {
@@ -258,7 +263,7 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
                         eligible
                     };
                     let channel = self
-                        .channel_selector
+                        .data_channel_selector
                         .select(rng, eligible)
                         .expect("at least one enabled channel for the data rate")
                         as u8;
@@ -290,6 +295,16 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
         (self.frequency_valid)(freq)
     }
 
+    fn snapshot_selection(&mut self) {
+        self.join_snapshot = Some(self.join_channels.clone());
+    }
+
+    fn restore_selection(&mut self) {
+        if let Some(join_channels) = self.join_snapshot.take() {
+            self.join_channels = join_channels;
+        }
+    }
+
     fn has_fixed_channel_plan(&self) -> bool {
         true
     }
@@ -314,5 +329,42 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(all(test, feature = "region-us915"))]
+mod tests {
+    use super::*;
+    use crate::mac::Frame;
+    use crate::region::{Configuration, Region};
+    use rand_core::RngCore;
+
+    struct ZeroRng;
+
+    impl RngCore for ZeroRng {
+        fn next_u32(&mut self) -> u32 {
+            0
+        }
+        fn next_u64(&mut self) -> u64 {
+            0
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.fill(0);
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn restore_selection_rolls_back_the_channel_walk() {
+        let mut config = Configuration::new(Region::US915);
+        let mut rng = ZeroRng;
+        config.snapshot_selection();
+        let advanced = config.select_tx_channel(&mut rng, DR::_0, &Frame::Join).frequency;
+        // The refusal rolls the selection back to the snapshot.
+        config.restore_selection();
+        assert_eq!(config.select_tx_channel(&mut rng, DR::_0, &Frame::Join).frequency, advanced);
     }
 }

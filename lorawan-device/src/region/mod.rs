@@ -587,6 +587,14 @@ impl Configuration {
         mut_region_dispatch!(self, select_tx_channel, rng, datarate, frame)
     }
 
+    pub(crate) fn snapshot_selection(&mut self) {
+        mut_region_dispatch!(self, snapshot_selection)
+    }
+
+    pub(crate) fn restore_selection(&mut self) {
+        mut_region_dispatch!(self, restore_selection)
+    }
+
     pub(crate) fn reset(&mut self) {
         mut_region_dispatch!(self, reset)
     }
@@ -790,6 +798,9 @@ pub(crate) trait RegionHandler {
         datarate: DR,
         frame: &Frame,
     ) -> TxChannel;
+
+    fn snapshot_selection(&mut self);
+    fn restore_selection(&mut self);
 
     fn get_rx_datarate(&self, datarate: DR, rx1_dr_offset: u8, window: &Window) -> DR;
     fn get_rx2_frequency(&self) -> u32;

@@ -262,6 +262,8 @@ impl Mac {
             self.scheduler.start_join_cycle();
         }
         let join_datarate = self.region.get_join_datarate();
+        // Refusal must not consume a channel-walk step.
+        self.region.snapshot_selection();
         let (mut tx_config, tx_channel) =
             self.region.create_tx_config(rng, join_datarate, &Frame::Join);
         tx_config.adjust_power(self.board_eirp.max_power, self.board_eirp.antenna_gain);
@@ -272,6 +274,7 @@ impl Mac {
             .join_wait_ms(toa_ms, now_ms)
             .max(self.scheduler.join_retry_wait_ms(rng, now_ms))
         {
+            self.region.restore_selection();
             return Err(Error::DutyCycleBackoff { remaining_ms });
         }
 

@@ -72,8 +72,11 @@ type ChannelPlan = [Option<Channel>; NUM_CHANNELS_DYNAMIC as usize];
 pub(crate) struct DynamicChannelPlan<R: DynamicChannelRegion> {
     channels: ChannelPlan,
     channel_mask: ChannelMask<9>,
-    channel_selector: ChannelSelector,
+    data_channel_selector: ChannelSelector,
     join_channel_selector: ChannelSelector,
+    /// Selection snapshot, restored on a backoff refusal so no walk step
+    /// is consumed.
+    selection_snapshot: Option<(ChannelSelector, ChannelSelector)>,
     _dynamic_channel_region: PhantomData<R>,
     frequency_valid: fn(u32) -> bool,
 }
@@ -89,8 +92,9 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
         Self {
             channels: Self::default_channels(),
             channel_mask: Default::default(),
-            channel_selector: Default::default(),
+            data_channel_selector: Default::default(),
             join_channel_selector: Default::default(),
+            selection_snapshot: None,
             _dynamic_channel_region: Default::default(),
             frequency_valid: freq_fn,
         }
@@ -146,8 +150,9 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
     fn reset(&mut self) {
         self.channels = Self::default_channels();
         self.channel_mask = Default::default();
-        self.channel_selector = Default::default();
+        self.data_channel_selector = Default::default();
         self.join_channel_selector = Default::default();
+        self.selection_snapshot = None;
     }
 
     fn process_join_accept(&mut self, c_f_list: Option<&CfList>) {
@@ -268,7 +273,7 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
                     eligible = self.eligible_data_channels(datarate);
                 }
                 let index = self
-                    .channel_selector
+                    .data_channel_selector
                     .select(rng, eligible)
                     .expect("at least one enabled channel");
                 let ch = self.channels[index].unwrap();
@@ -300,6 +305,18 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
 
     fn frequency_valid(&self, freq: u32) -> bool {
         (self.frequency_valid)(freq)
+    }
+
+    fn snapshot_selection(&mut self) {
+        self.selection_snapshot =
+            Some((self.data_channel_selector.clone(), self.join_channel_selector.clone()));
+    }
+
+    fn restore_selection(&mut self) {
+        if let Some((data, join)) = self.selection_snapshot.take() {
+            self.data_channel_selector = data;
+            self.join_channel_selector = join;
+        }
     }
 
     fn has_fixed_channel_plan(&self) -> bool {
@@ -450,6 +467,25 @@ mod tests {
             self.fill_bytes(dest);
             Ok(())
         }
+    }
+
+    #[test]
+    fn restore_selection_rolls_back_the_channel_walk() {
+        let mut config = Configuration::new(Region::EU868);
+        let mut rng = ZeroRng;
+        config.snapshot_selection();
+        let advanced_join = config.select_tx_channel(&mut rng, DR::_5, &Frame::Join).frequency;
+        let advanced_data = config.select_tx_channel(&mut rng, DR::_5, &Frame::Data).frequency;
+        // The refusal rolls the selection back to the snapshot.
+        config.restore_selection();
+        assert_eq!(
+            config.select_tx_channel(&mut rng, DR::_5, &Frame::Join).frequency,
+            advanced_join
+        );
+        assert_eq!(
+            config.select_tx_channel(&mut rng, DR::_5, &Frame::Data).frequency,
+            advanced_data
+        );
     }
 
     #[test]
