@@ -70,6 +70,21 @@ impl Scheduler {
     pub(crate) fn reset(&mut self) {
         *self = Self::new()
     }
+    // TODO: Implement backoff logic based on TS001 §7
+    pub(crate) fn start_join_cycle(&mut self) {}
+    pub(crate) fn complete_join(&mut self) {}
+    pub(crate) fn record_join_failure(&mut self, _now_ms: Option<u64>) {}
+    pub(crate) fn account_join_budget(&mut self, _toa_ms: u32, _now_ms: Option<u64>) {}
+    pub(crate) fn join_wait_ms(&mut self, _toa_ms: u32, _now_ms: Option<u64>) -> Option<u32> {
+        None
+    }
+    pub(crate) fn join_retry_wait_ms<RNG: rand_core::RngCore>(
+        &mut self,
+        _rng: &mut RNG,
+        _now_ms: Option<u64>,
+    ) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(test)]

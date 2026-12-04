@@ -104,6 +104,11 @@ where
 pub enum Error<R> {
     Radio(R),
     Mac(mac::Error),
+    /// A duty-cycle backoff is still pending. Wait `remaining_ms` before the
+    /// next transmission.
+    DutyCycleBackoff {
+        remaining_ms: u32,
+    },
     /// The non-volatile store failed a save that must complete before the stack can
     /// proceed (the DevNonce before a join request goes on the air).
     Nvm,
@@ -147,7 +152,12 @@ pub enum MulticastResponse {
 
 impl<R> From<mac::Error> for Error<R> {
     fn from(e: mac::Error) -> Self {
-        Error::Mac(e)
+        match e {
+            mac::Error::DutyCycleBackoff { remaining_ms } => {
+                Error::DutyCycleBackoff { remaining_ms }
+            }
+            e => Error::Mac(e),
+        }
     }
 }
 
@@ -513,6 +523,7 @@ where
                     &mut self.rng,
                     NetworkCredentials::new(*appeui, *deveui, *appkey),
                     &mut self.radio_buffer,
+                    self.timer.now_ms().await,
                 )?;
 
                 // The DevNonce must be durable before the request goes on the air;
@@ -968,7 +979,7 @@ where
             return Ok(response);
         }
         debug!("RX2 did not receive anything.");
-        Ok(self.mac.rx2_complete())
+        Ok(self.mac.rx2_complete(self.timer.now_ms().await))
     }
 
     /// Helper function to handle MAC responses and perform common actions
@@ -1029,12 +1040,12 @@ where
             #[cfg(feature = "certification")]
             mac::Response::LinkCheckReq => {
                 let _ = mac.add_uplink(lorawan::maccommandcreator::LinkCheckReqCreator::new());
-                Ok(Some(mac.rx2_complete()))
+                Ok(Some(mac.rx2_complete(None)))
             }
             #[cfg(feature = "certification")]
             mac::Response::DeviceTimeReq => {
                 let _ = mac.add_uplink(lorawan::maccommandcreator::DeviceTimeReqCreator::new());
-                Ok(Some(mac.rx2_complete()))
+                Ok(Some(mac.rx2_complete(None)))
             }
             #[cfg(feature = "certification")]
             mac::Response::UplinkStaged => {

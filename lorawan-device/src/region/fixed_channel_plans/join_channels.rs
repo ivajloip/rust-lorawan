@@ -349,7 +349,7 @@ mod test {
         let mut checked_fat_bank = false;
         for _ in 0..9 {
             let (tx_config, rx_windows, _) =
-                mac.join_otaa::<_, 255>(&mut rng, credentials.clone(), &mut buf).unwrap();
+                mac.join_otaa::<_, 255>(&mut rng, credentials.clone(), &mut buf, None).unwrap();
             if tx_config.rf.modulation.lora().unwrap().bw == Bandwidth::_500KHz {
                 // Join on the fat bank is forced to DR4 (SF8/500kHz)...
                 assert_eq!(tx_config.rf.modulation.lora().unwrap().sf, SpreadingFactor::_8);
@@ -367,7 +367,7 @@ mod test {
             // RX2 is always DR8 (SF12/500kHz) at 923.3 MHz for US915
             assert_eq!(rx_windows.rx2.frequency, 923_300_000);
             assert_eq!(rx_windows.rx2.modulation.lora().unwrap().sf, SpreadingFactor::_12);
-            mac.rx2_complete();
+            mac.rx2_complete(None);
         }
         assert!(checked_fat_bank, "9 join attempts must include one 500 kHz channel");
     }
@@ -388,6 +388,7 @@ mod test {
                     AppKey::from(get_key()),
                 ),
                 &mut buf,
+                None,
             )
             .unwrap();
         // Confirm that the join request occurs on our subband
@@ -452,6 +453,7 @@ mod test {
                     AppKey::from(get_key()),
                 ),
                 &mut buf,
+                None,
             )
             .unwrap();
         // Confirm that the join request occurs on our subband
@@ -498,7 +500,7 @@ mod test {
                 "Unexpected frequency: {} is above 905.3 MHz!",
                 tx_config.rf.frequency
             );
-            mac.rx2_complete();
+            mac.rx2_complete(None);
         }
     }
 }
