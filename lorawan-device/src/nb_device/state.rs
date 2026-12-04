@@ -167,7 +167,7 @@ impl Idle {
 
         let response = match event {
             // tolerate unexpected timeout
-            Event::Join(creds) => match mac.join_otaa::<RNG, N>(rng, creds, buf) {
+            Event::Join(creds) => match mac.join_otaa::<RNG, N>(rng, creds, buf, None) {
                 Err(e) => IntermediateResponse::EarlyReturn(Err(e.into())),
                 Ok((tx_config, rx_windows, dev_nonce)) => IntermediateResponse::RadioTx((
                     Frame::Join,
@@ -455,7 +455,7 @@ impl WaitingForRx {
                     // Timeout during second RxWindow: give up, or retransmit
                     // the frame while NbTrans allows it
                     Rx::_2(_) => {
-                        let response = mac.rx2_complete();
+                        let response = mac.rx2_complete(None);
                         self.complete_or_retransmit(
                             response,
                             mac,

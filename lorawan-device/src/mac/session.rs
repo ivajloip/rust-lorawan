@@ -904,7 +904,7 @@ mod tests {
         );
 
         let (tx_config, _, _) =
-            mac.join_otaa(&mut rand::rngs::OsRng, credentials, &mut buf).unwrap();
+            mac.join_otaa(&mut rand::rngs::OsRng, credentials, &mut buf, None).unwrap();
 
         let bb = tx_config.rf.modulation.lora().unwrap();
         assert_eq!(bb.sf, lora_modulation::SpreadingFactor::_10);
