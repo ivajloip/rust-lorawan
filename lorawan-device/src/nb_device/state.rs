@@ -41,7 +41,7 @@ else(Ready)║ ╚═════════════╝   ║              
 use super::super::*;
 use super::{
     Event, RadioBuffer, Response, Timings,
-    mac::{Frame, Mac, RxWindows, Window},
+    mac::{Frame, Mac, RxWindows, Window, frame_airtime_ms},
     radio,
 };
 
@@ -201,10 +201,19 @@ impl Idle {
         match response {
             IntermediateResponse::EarlyReturn(response) => (State::Idle(self), response),
             IntermediateResponse::RadioTx((frame, tx_config, rx_windows, fcnt_up)) => {
+                let frame_len = buf.as_ref_for_read().len();
                 let event: radio::Event<'_, R> =
                     radio::Event::TxRequest(tx_config, buf.as_ref_for_read());
                 match radio.handle_event(event) {
                     Ok(response) => {
+                        // The nb device has no clock or measured airtime, so
+                        // the frame estimate is what gets accounted.
+                        let toa_ms =
+                            frame_airtime_ms(&tx_config.rf.modulation, frame_len.min(255) as u8);
+                        match frame {
+                            Frame::Join => mac.account_join(&tx_config, toa_ms, None),
+                            Frame::Data => mac.account_uplink(&tx_config, toa_ms, None),
+                        }
                         match response {
                             // intermediate state where we wait for Join to complete sending
                             // allows for asynchronous sending
@@ -508,25 +517,39 @@ impl WaitingForRx {
                 // frequencies as usual; the frame itself (and its FCntUp) is
                 // unchanged.
                 let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng);
+                let frame_len = retransmit_buf.as_ref_for_read().len();
                 let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
                 match radio.handle_event(event) {
-                    Ok(radio::Response::Txing) => (
-                        State::SendingData(SendingData {
-                            frame: self.frame,
-                            rx_windows,
-                            fcnt_up: self.fcnt_up,
-                        }),
-                        Ok(Response::UplinkSending(self.fcnt_up)),
-                    ),
-                    Ok(radio::Response::TxDone(ms)) => data_rxwindow1_timeout::<R, N>(
-                        self.frame,
-                        rx_windows,
-                        self.fcnt_up,
-                        mac,
-                        radio,
-                        ms,
-                    ),
-                    _ => (State::WaitingForRx(self), Err(Error::UnexpectedRadioResponse.into())),
+                    Ok(response) => {
+                        mac.account_uplink(
+                            &tx,
+                            frame_airtime_ms(&tx.rf.modulation, frame_len.min(255) as u8),
+                            None,
+                        );
+                        match response {
+                            radio::Response::Txing => (
+                                State::SendingData(SendingData {
+                                    frame: self.frame,
+                                    rx_windows,
+                                    fcnt_up: self.fcnt_up,
+                                }),
+                                Ok(Response::UplinkSending(self.fcnt_up)),
+                            ),
+                            radio::Response::TxDone(ms) => data_rxwindow1_timeout::<R, N>(
+                                self.frame,
+                                rx_windows,
+                                self.fcnt_up,
+                                mac,
+                                radio,
+                                ms,
+                            ),
+                            _ => (
+                                State::WaitingForRx(self),
+                                Err(Error::UnexpectedRadioResponse.into()),
+                            ),
+                        }
+                    }
+                    Err(e) => (State::WaitingForRx(self), Err(super::Error::Radio(e))),
                 }
             }
             // A confirmed repetition: wait RETRANSMIT_TIMEOUT before re-arming TX.
@@ -585,16 +608,28 @@ impl WaitingForRx {
         // buffer is reused for reception).
         retransmit_buf.clear();
         retransmit_buf.extend_from_slice(buf.as_ref_for_read()).unwrap();
+        let frame_len = retransmit_buf.as_ref_for_read().len();
         let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
         match radio.handle_event(event) {
-            Ok(radio::Response::Txing) => (
-                State::SendingData(SendingData { frame: self.frame, rx_windows, fcnt_up }),
-                Ok(Response::UplinkSending(fcnt_up)),
-            ),
-            Ok(radio::Response::TxDone(ms)) => {
-                data_rxwindow1_timeout::<R, N>(self.frame, rx_windows, fcnt_up, mac, radio, ms)
+            Ok(response) => {
+                // Account answer airtime
+                mac.account_uplink(
+                    &tx,
+                    frame_airtime_ms(&tx.rf.modulation, frame_len.min(255) as u8),
+                    None,
+                );
+                match response {
+                    radio::Response::Txing => (
+                        State::SendingData(SendingData { frame: self.frame, rx_windows, fcnt_up }),
+                        Ok(Response::UplinkSending(fcnt_up)),
+                    ),
+                    radio::Response::TxDone(ms) => data_rxwindow1_timeout::<R, N>(
+                        self.frame, rx_windows, fcnt_up, mac, radio, ms,
+                    ),
+                    _ => (State::WaitingForRx(self), Err(Error::UnexpectedRadioResponse.into())),
+                }
             }
-            _ => (State::WaitingForRx(self), Err(Error::UnexpectedRadioResponse.into())),
+            Err(e) => (State::WaitingForRx(self), Err(super::Error::Radio(e))),
         }
     }
 }
@@ -628,16 +663,30 @@ impl WaitingForRetransmitTimeout {
                 RetransmitTimeoutAction::Retransmit(frame, fcnt_up) => {
                     // Re-select the channel; the frame itself is unchanged.
                     let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng);
+                    let frame_len = retransmit_buf.as_ref_for_read().len();
                     let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
                     match radio.handle_event(event) {
-                        Ok(radio::Response::Txing) => (
-                            State::SendingData(SendingData { frame, rx_windows, fcnt_up }),
-                            Ok(Response::UplinkSending(fcnt_up)),
-                        ),
-                        Ok(radio::Response::TxDone(ms)) => data_rxwindow1_timeout::<R, N>(
-                            frame, rx_windows, fcnt_up, mac, radio, ms,
-                        ),
-                        _ => (State::Idle(Idle), Err(Error::UnexpectedRadioResponse.into())),
+                        Ok(response) => {
+                            // Account retransmit airtime
+                            mac.account_uplink(
+                                &tx,
+                                frame_airtime_ms(&tx.rf.modulation, frame_len.min(255) as u8),
+                                None,
+                            );
+                            match response {
+                                radio::Response::Txing => (
+                                    State::SendingData(SendingData { frame, rx_windows, fcnt_up }),
+                                    Ok(Response::UplinkSending(fcnt_up)),
+                                ),
+                                radio::Response::TxDone(ms) => data_rxwindow1_timeout::<R, N>(
+                                    frame, rx_windows, fcnt_up, mac, radio, ms,
+                                ),
+                                _ => {
+                                    (State::Idle(Idle), Err(Error::UnexpectedRadioResponse.into()))
+                                }
+                            }
+                        }
+                        Err(e) => (State::Idle(Idle), Err(super::Error::Radio(e))),
                     }
                 }
             },

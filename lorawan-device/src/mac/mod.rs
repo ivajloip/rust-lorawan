@@ -10,6 +10,7 @@ use crate::{
     region,
 };
 use heapless::Vec;
+use lora_modulation::Modulation;
 use lorawan::maccommands::SerializableMacCommand;
 use lorawan::parser::DevAddr;
 use lorawan::types::DR;
@@ -211,6 +212,12 @@ pub struct SendData<'a> {
     pub confirmed: bool,
 }
 
+/// The airtime in ms of a `frame_len`-byte LoRaWAN frame (MHDR through MIC)
+/// at the given modulation settings, rounded up.
+pub(crate) fn frame_airtime_ms(modulation: &Modulation, frame_len: u8) -> u32 {
+    modulation.time_on_air_us(frame_len).div_ceil(1000) as u32
+}
+
 pub(crate) type Result<T = ()> = core::result::Result<T, Error>;
 
 impl Mac {
@@ -279,6 +286,26 @@ impl Mac {
     /// Join via ABP. This does not transmit a join request frame, but instead sets the session.
     pub(crate) fn set_session(&mut self, session: Session) {
         self.state = State::Joined(session);
+    }
+
+    /// Account an attempted unicast uplink of `toa_ms`.
+    pub(crate) fn account_uplink(
+        &mut self,
+        _tx_config: &radio::TxConfig,
+        toa_ms: u32,
+        _now_ms: Option<u64>,
+    ) {
+        trace!("accounting uplink airtime: {} ms", toa_ms);
+    }
+
+    /// Account an attempted Join-Request of `toa_ms`.
+    pub(crate) fn account_join(
+        &mut self,
+        _tx_config: &radio::TxConfig,
+        toa_ms: u32,
+        _now_ms: Option<u64>,
+    ) {
+        trace!("accounting join airtime: {} ms", toa_ms);
     }
 
     /// Prepare the radio buffer for transmitting a data frame and provide the radio configuration
