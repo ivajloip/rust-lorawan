@@ -42,6 +42,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   return `impl Future` instead of being `async fn`
 - Add `async_device::Timer::now_ms`: the monotonic milliseconds since the
   timer was created, or `None` when the timer keeps no clock
+- Add join retransmission backoff per TS001 §7 (Table 56).
+- Breaking: `join()` returns the new variant to signal application while
+  backoff is due: `Error::DutyCycleBackoff { remaining_ms }`
 
 ## [v0.12.1]
 
