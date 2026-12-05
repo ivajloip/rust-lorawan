@@ -216,6 +216,9 @@ pub struct SendData<'a> {
     pub confirmed: bool,
 }
 
+/// Length of a Join-Request frame
+const JOIN_REQUEST_LEN: u8 = 23;
+
 /// The airtime in ms of a `frame_len`-byte LoRaWAN frame (MHDR through MIC)
 /// at the given modulation settings, rounded up.
 pub(crate) fn frame_airtime_ms(modulation: &Modulation, frame_len: u8) -> u32 {
@@ -268,8 +271,7 @@ impl Mac {
         let (mut tx_config, tx_channel) =
             self.region.create_tx_config(rng, join_datarate, &Frame::Join);
         tx_config.adjust_power(self.board_eirp.max_power, self.board_eirp.antenna_gain);
-        // A Join-Request is always 23 bytes.
-        let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, 23);
+        let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, JOIN_REQUEST_LEN);
         if let Some(remaining_ms) = self
             .scheduler
             .join_wait_ms(toa_ms, now_ms)
@@ -316,13 +318,10 @@ impl Mac {
         trace!("accounting uplink airtime: {} ms", toa_ms);
     }
 
-    /// Account an attempted Join-Request of `toa_ms`.
-    pub(crate) fn account_join(
-        &mut self,
-        _tx_config: &radio::TxConfig,
-        toa_ms: u32,
-        now_ms: Option<u64>,
-    ) {
+    /// Account an attempted Join-Request. The airtime is derived from the
+    /// frame length and the modulation properties in `tx_config`.
+    pub(crate) fn account_join(&mut self, tx_config: &radio::TxConfig, now_ms: Option<u64>) {
+        let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, JOIN_REQUEST_LEN);
         trace!("accounting join airtime: {} ms", toa_ms);
         self.scheduler.account_join_budget(toa_ms, now_ms);
     }

@@ -536,7 +536,7 @@ where
                     .tx(tx_config, self.radio_buffer.as_ref_for_read())
                     .await
                     .map_err(Error::Radio)?;
-                self.mac.account_join(&tx_config, ms, self.timer.now_ms().await);
+                self.mac.account_join(&tx_config, self.timer.now_ms().await);
 
                 // Receive join response within RX window
                 self.timer.reset();
