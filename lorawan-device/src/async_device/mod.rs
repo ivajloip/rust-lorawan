@@ -11,6 +11,8 @@ use rand_core::RngCore;
 
 pub use crate::region::DR;
 use crate::{
+    DeviceHandler, SetDatarateError,
+    nvm::{MAX_BLOB_LEN, NoNvm, NonVolatileStore, NvmRegion, PersistentIdentity},
     radio::{RadioBuffer, RfConfig, RxConfig},
     rng,
 };
@@ -64,11 +66,16 @@ use self::radio::RxStatus;
 /// that may be buffered. The defaults are 256 and 1 respectively which should be fine for Class A devices. **For Class
 /// C operation**, it is recommended to increase D to at least 2, if not 3. This is because during the RX1/RX2 windows
 /// after a Class A transmit, it is possible to receive Class C downlinks (in additional to any RX1/RX2 responses!).
-pub struct Device<R, T, G, const N: usize = 256, const D: usize = 1>
+///
+/// S is a user-supplied [`NonVolatileStore`], set via [`Device::restore`]. It enables the
+/// LoRaWAN 1.0.4 join rules: a persisted monotonic DevNonce and JoinNonce replay protection.
+/// The default [`NoNvm`] keeps the stack at LoRaWAN 1.0.2 with no persistence code compiled in.
+pub struct Device<R, T, G, const N: usize = 256, const D: usize = 1, S = NoNvm, H = ()>
 where
     R: radio::PhyRxTx + Timings,
     T: radio::Timer,
     G: RngCore,
+    S: NonVolatileStore,
 {
     radio: R,
     /// Access to provided (pseudo)-random number generator.
@@ -81,6 +88,13 @@ where
     /// bit and MAC commands) after the radio buffer is reused for reception.
     retransmit_buffer: RadioBuffer<N>,
     downlink: Vec<Downlink, D>,
+    /// Whether the last prepared uplink dropped non-empty application data.
+    payload_dropped: bool,
+    store: S,
+    handler: H,
+    /// Uplink periodicity requested through the certification protocol, in seconds.
+    #[cfg(feature = "certification")]
+    override_periodicity: Option<u16>,
     #[cfg(feature = "class-c")]
     class_c: bool,
 }
@@ -90,6 +104,9 @@ where
 pub enum Error<R> {
     Radio(R),
     Mac(mac::Error),
+    /// The non-volatile store failed a save that must complete before the stack can
+    /// proceed (the DevNonce before a join request goes on the air).
+    Nvm,
 }
 
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
@@ -173,7 +190,31 @@ where
     }
 }
 
-impl<R, T, G, const N: usize, const D: usize> Device<R, T, G, N, D>
+impl<R, T, const N: usize, const D: usize, S> Device<R, T, rng::Prng, N, D, S, ()>
+where
+    R: radio::PhyRxTx + Timings,
+    T: radio::Timer,
+    S: NonVolatileStore,
+{
+    /// Create a [`Device`] backed by a non-volatile store, like [`restore`](Device::restore), but let
+    /// [`Device`] use an algorithmic PRNG seeded with `seed` instead of an external RNG.
+    ///
+    /// # ⚠️Warning⚠️
+    ///
+    /// This function must **always** be called with a new randomly generated seed! **Never** call this function more
+    /// than once using the same seed. Generate the seed using a true random number generator.
+    pub async fn restore_with_seed(
+        region: region::Configuration,
+        radio: R,
+        timer: T,
+        seed: u64,
+        store: S,
+    ) -> Result<Self, S::Error> {
+        Device::restore(region, radio, timer, rng::Prng::new(seed), store).await
+    }
+}
+
+impl<R, T, G, const N: usize, const D: usize> Device<R, T, G, N, D, NoNvm>
 where
     R: radio::PhyRxTx + Timings,
     T: radio::Timer,
@@ -185,7 +226,7 @@ where
     /// See also [`new_with_seed`](Device::new_with_seed) to let [`Device`] use a builtin PRNG by providing a random
     /// seed.
     pub fn new(region: region::Configuration, radio: R, timer: T, rng: G) -> Self {
-        Device::new_with_session(region, radio, timer, rng, None)
+        Self::new_with_session_and_handler((), region, radio, timer, rng, None)
     }
 
     /// Create a new [`Device`] and provide an optional [`Session`].
@@ -196,11 +237,44 @@ where
         rng: G,
         session: Option<Session>,
     ) -> Self {
-        let mut mac = Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN);
+        Self::new_with_session_and_handler((), region, radio, timer, rng, session)
+    }
+}
+
+impl<R, T, G, const N: usize, const D: usize, H> Device<R, T, G, N, D, NoNvm, H>
+where
+    R: radio::PhyRxTx + Timings,
+    T: radio::Timer,
+    G: RngCore,
+    H: DeviceHandler,
+{
+    /// Create a [`Device`] with application device hooks and no store.
+    pub fn new_with_handler(
+        handler: H,
+        region: region::Configuration,
+        radio: R,
+        timer: T,
+        rng: G,
+    ) -> Self {
+        Self::new_with_session_and_handler(handler, region, radio, timer, rng, None)
+    }
+
+    /// Create a [`Device`] with application device hooks and an optional [`Session`].
+    pub fn new_with_session_and_handler(
+        handler: H,
+        region: region::Configuration,
+        radio: R,
+        timer: T,
+        rng: G,
+        session: Option<Session>,
+    ) -> Self {
+        let mut mac =
+            Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN, radio.modulation_support());
         if let Some(session) = session {
             mac.set_session(session);
         }
         Self {
+            handler,
             radio,
             rng,
             mac,
@@ -208,9 +282,99 @@ where
             retransmit_buffer: RadioBuffer::new(),
             timer,
             downlink: Vec::new(),
+            payload_dropped: false,
+            store: NoNvm,
+            #[cfg(feature = "certification")]
+            override_periodicity: None,
             #[cfg(feature = "class-c")]
             class_c: false,
         }
+    }
+}
+
+impl<R, T, G, const N: usize, const D: usize, S> Device<R, T, G, N, D, S, ()>
+where
+    R: radio::PhyRxTx + Timings,
+    T: radio::Timer,
+    G: RngCore,
+    S: NonVolatileStore,
+{
+    pub async fn restore(
+        region: region::Configuration,
+        radio: R,
+        timer: T,
+        rng: G,
+        store: S,
+    ) -> Result<Self, S::Error> {
+        Self::restore_with_handler((), region, radio, timer, rng, store).await
+    }
+}
+
+impl<R, T, G, const N: usize, const D: usize, S, H> Device<R, T, G, N, D, S, H>
+where
+    R: radio::PhyRxTx + Timings,
+    T: radio::Timer,
+    G: RngCore,
+    S: NonVolatileStore,
+    H: DeviceHandler,
+{
+    /// Create a [`Device`] backed by a non-volatile store, loading the persisted join
+    /// counters. This is the only constructor for LoRaWAN 1.0.4 operation.
+    ///
+    /// A missing or corrupt identity blob means fresh counters. Only store access errors
+    /// are returned. A corrupt identity blob restarts the DevNonce at 0, which a join
+    /// server rejects until the counter passes its last value, so stores must write
+    /// the identity atomically.
+    pub async fn restore_with_handler(
+        handler: H,
+        region: region::Configuration,
+        radio: R,
+        timer: T,
+        rng: G,
+        mut store: S,
+    ) -> Result<Self, S::Error> {
+        let mut mac =
+            Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN, radio.modulation_support());
+        reload_identity(&mut store, &mut mac).await?;
+        Ok(Self {
+            handler,
+            radio,
+            rng,
+            mac,
+            radio_buffer: RadioBuffer::new(),
+            retransmit_buffer: RadioBuffer::new(),
+            timer,
+            downlink: Vec::new(),
+            payload_dropped: false,
+            store,
+            #[cfg(feature = "certification")]
+            override_periodicity: None,
+            #[cfg(feature = "class-c")]
+            class_c: false,
+        })
+    }
+
+    /// Close FPort 224 for good, as the certification protocol's DutFPort224DisableReq
+    /// does over the air: certification downlinks become ordinary application data. With
+    /// a store the closed port survives reboots.
+    #[cfg(feature = "certification")]
+    pub async fn disable_certification(&mut self) -> Result<(), Error<R::PhyError>> {
+        self.mac.disable_certification();
+        persist_identity(&mut self.store, &self.mac).await
+    }
+
+    /// Whether FPort 224 downlinks are processed as certification commands. True on a
+    /// fresh device.
+    #[cfg(feature = "certification")]
+    pub fn certification_enabled(&self) -> bool {
+        self.mac.certification_enabled()
+    }
+
+    /// Uplink periodicity in seconds requested through the certification protocol,
+    /// or `None` for the application's default.
+    #[cfg(feature = "certification")]
+    pub fn get_override_periodicity(&self) -> Option<u16> {
+        self.override_periodicity
     }
 
     /// Enables Class C behavior. Note that Class C downlinks are not possible until a confirmed
@@ -305,8 +469,12 @@ where
     }
 
     /// Set the data rate being used by this device. This overrides the region default.
-    pub fn set_datarate(&mut self, datarate: DR) {
-        self.mac.configuration.data_rate = datarate;
+    ///
+    /// ADR has to be disabled first, see [`set_adr`](Self::set_adr). The data rate
+    /// is then kept across joins, limited to what the default channels support.
+    pub fn set_datarate(&mut self, datarate: DR) -> core::result::Result<(), SetDatarateError> {
+        // TODO: Check whether radio supports selected datarate
+        self.mac.set_datarate(datarate)
     }
 
     /// Whether Adaptive Data Rate (ADR) is enabled.
@@ -321,9 +489,11 @@ where
     /// Enable or disable Adaptive Data Rate (ADR).
     ///
     /// ADR is enabled by default. Disable it for mobile devices or when the
-    /// application manages data rate itself.
+    /// application manages data rate itself. Enabling it again hands the data
+    /// rate back to the network and forgets one set with
+    /// [`set_datarate`](Self::set_datarate).
     pub fn set_adr(&mut self, enabled: bool) {
-        self.mac.configuration.adr_enabled = enabled;
+        self.mac.configuration.set_adr(enabled);
         if !enabled && let Some(session) = self.mac.get_session_mut() {
             session.adr_ack_cnt = 0;
         }
@@ -343,7 +513,11 @@ where
                     &mut self.rng,
                     NetworkCredentials::new(*appeui, *deveui, *appkey),
                     &mut self.radio_buffer,
-                );
+                )?;
+
+                // The DevNonce must be durable before the request goes on the air;
+                // a reset after transmit would otherwise reuse it.
+                persist_identity(&mut self.store, &self.mac).await?;
 
                 // Transmit the join payload
                 let ms = self
@@ -354,7 +528,12 @@ where
 
                 // Receive join response within RX window
                 self.timer.reset();
-                Ok(self.rx_downlink(&Frame::Join, ms, &rx_windows).await?.into())
+                let response = self.rx_downlink(&Frame::Join, ms, &rx_windows).await?;
+                if matches!(response, mac::Response::JoinSuccess) {
+                    // The next join rejects an accept repeating this JoinNonce.
+                    persist_identity(&mut self.store, &self.mac).await?;
+                }
+                Ok(response.into())
             }
             JoinMode::ABP { nwkskey, appskey, devaddr } => {
                 self.mac.join_abp(*nwkskey, *appskey, *devaddr);
@@ -367,8 +546,8 @@ where
     /// data is copied into the provided byte slice.
     ///
     /// The returned future completes when the data have been sent successfully and downlink data,
-    /// if any, is available by calling take_downlink. Response::DownlinkReceived indicates a
-    /// downlink is available.
+    /// if any, is available by calling [`take_downlink`](Self::take_downlink).
+    /// Response::DownlinkReceived indicates a downlink is available.
     ///
     /// When the network has set NbTrans > 1 via LinkADRReq (LoRaWAN 1.0.4), a frame that
     /// receives no downlink in RX1/RX2 is retransmitted automatically with the same FCntUp,
@@ -384,8 +563,13 @@ where
     /// start as soon as `send` returns.
     ///
     /// In Class C mode, it is possible to get one or more downlinks and `Reponse::DownlinkReceived`
-    /// maybe not even be indicated. It is recommended to call `take_downlink` after `send` until
-    /// it returns `None`.
+    /// maybe not even be indicated. It is recommended to call [`take_downlink`](Self::take_downlink)
+    /// after `send` until it returns `None`.
+    ///
+    /// If pending MAC answers do not fit in FOpts, they are sent automatically in
+    /// FPort 0 and the application payload is dropped. Call
+    /// [`take_payload_dropped`](Self::take_payload_dropped) after `send` to check
+    /// whether non-empty application data was dropped.
     pub async fn send(
         &mut self,
         data: &[u8],
@@ -393,74 +577,111 @@ where
         confirmed: bool,
     ) -> Result<SendResponse, Error<R::PhyError>> {
         // Prepare transmission buffer
-        let (mut tx_config, mut rx_windows, _fcnt_up) = self.mac.send::<G, N>(
+        let (tx_config, rx_windows, _fcnt_up) = match self.mac.send::<G, N>(
             &mut self.rng,
             &mut self.radio_buffer,
             &SendData { data, fport, confirmed },
-        )?;
+        ) {
+            Ok(v) => v,
+            // The FCntUp counter is full, no further uplink can be prepared.
+            Err(mac::Error::SessionExpired) => return Ok(SendResponse::SessionExpired),
+            Err(e) => return Err(e.into()),
+        };
+        self.payload_dropped = self.mac.take_payload_dropped();
         // Retain a copy of the built frame for potential NbTrans retransmissions
         self.retransmit_buffer.clear();
         self.retransmit_buffer.extend_from_slice(self.radio_buffer.as_ref_for_read()).unwrap();
 
-        let mut ms = 0u32;
-        let mut tx_pending = true;
+        let response = self.run_uplink_cycle(tx_config, rx_windows).await?;
+        Ok(match response {
+            mac::Response::NoUpdate => SendResponse::RxComplete,
+            response => response.into(),
+        })
+    }
+
+    /// Run the complete uplink cycle of a frame staged in
+    /// `retransmit_buffer`: transmit it, then run its RX windows and NbTrans
+    /// retransmissions until the MAC reports a terminal response.
+    ///
+    /// A package answer or downlink confirmation staged during the cycle is
+    /// sent right away as a regular uplink with its own RX windows.
+    /// Cycle keeps track of the first response that application cares about.
+    async fn run_uplink_cycle(
+        &mut self,
+        mut tx_config: radio::TxConfig,
+        mut rx_windows: mac::RxWindows,
+    ) -> Result<mac::Response, Error<R::PhyError>> {
+        let mut reported: Option<mac::Response> = None;
         loop {
-            if tx_pending {
-                // Transmit our data packet
-                ms = self
+            let cycle = loop {
+                // Transmit the (possibly replaced) frame
+                let ms = self
                     .radio
                     .tx(tx_config, self.retransmit_buffer.as_ref_for_read())
                     .await
                     .map_err(Error::Radio)?;
-            }
 
-            // Wait for received data within window
-            self.timer.reset();
-            match self.rx_downlink(&Frame::Data, ms, &rx_windows).await? {
-                // NbTrans: the MAC will resend this frame with the same FCntUp;
-                // re-select the channel (and its RX windows) as usual
-                mac::Response::Retransmit => {
-                    (tx_config, rx_windows) = self.mac.retransmit_config::<G>(&mut self.rng);
-                    tx_pending = true;
-                }
-                // Every repetition of a confirmed frame waits RETRANSMIT_TIMEOUT.
-                mac::Response::RetransmitConfirmed => {
-                    let timeout_ms = mac::retransmit_timeout_ms(&mut self.rng);
-                    debug!(
-                        "Retransmitting confirmed frame; waiting {} ms before the next copy.",
-                        timeout_ms
-                    );
-                    // A downlink accepted during the wait (class C) ends the
-                    // retransmission cycle: the MAC has moved to the next FCntUp.
-                    if let Some(response) = self.retransmit_wait(timeout_ms).await? {
-                        return Ok(response.into());
+                // Wait for received data within window
+                self.timer.reset();
+                let response = self.rx_downlink(&Frame::Data, ms, &rx_windows).await?;
+                match response {
+                    // NbTrans: the MAC will resend this frame with the same FCntUp
+                    mac::Response::Retransmit => {
+                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(&mut self.rng);
                     }
-                    (tx_config, rx_windows) = self.mac.retransmit_config::<G>(&mut self.rng);
-                    tx_pending = true;
-                }
-                // A certification answer was transmitted inside the RX window;
-                // it is a regular uplink, so run its RX windows (and NbTrans
-                // retransmissions) without transmitting again.
-                #[cfg(feature = "certification")]
-                mac::Response::UplinkPrepared => {
-                    (ms, rx_windows) = self.mac.take_pending_cert_rx();
-                    tx_pending = false;
-                }
-                response => {
-                    // Wait for random RETRANSMIT_TIMEOUT before reporting a NoAck.
-                    if matches!(response, mac::Response::NoAck) {
+                    // Every repetition of a confirmed frame waits RETRANSMIT_TIMEOUT.
+                    mac::Response::RetransmitConfirmed => {
                         let timeout_ms = mac::retransmit_timeout_ms(&mut self.rng);
                         debug!(
-                            "No ACK received; waiting {} ms before the next uplink.",
+                            "Retransmitting confirmed frame; waiting {} ms before the next copy.",
                             timeout_ms
                         );
+                        // A downlink accepted during the wait (class C) ends the
+                        // retransmission cycle.
                         if let Some(response) = self.retransmit_wait(timeout_ms).await? {
-                            return Ok(response.into());
+                            break response;
                         }
+                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(&mut self.rng);
                     }
-                    return Ok(response.into());
+                    // A certification reset dropped the session mid-cycle.
+                    mac::Response::NoUpdate => break mac::Response::NoUpdate,
+                    response => {
+                        // Wait for random RETRANSMIT_TIMEOUT before reporting a NoAck.
+                        if matches!(response, mac::Response::NoAck) {
+                            let timeout_ms = mac::retransmit_timeout_ms(&mut self.rng);
+                            debug!(
+                                "No ACK received; waiting {} ms before the next uplink.",
+                                timeout_ms
+                            );
+                            if let Some(response) = self.retransmit_wait(timeout_ms).await? {
+                                break response;
+                            }
+                        }
+                        break response;
+                    }
                 }
+            };
+            // Keep track of an earlier response
+            reported = match (reported, cycle) {
+                (None, mac::Response::NoUpdate) => None,
+                (None, cycle) => Some(cycle),
+                (reported, mac::Response::NoUpdate) => reported,
+                (reported, _) => reported,
+            };
+            // A staged package answer or immediate ACK is sent right away.
+            if !(self.mac.has_pending_package_answer() || self.mac.has_pending_immediate_ack()) {
+                return Ok(reported.unwrap_or(mac::Response::NoUpdate));
             }
+            let empty = SendData { data: &[], fport: 0, confirmed: false };
+            let (forced_tx, forced_rx, _fcnt_up) =
+                match self.mac.send::<G, N>(&mut self.rng, &mut self.radio_buffer, &empty) {
+                    Err(mac::Error::SessionExpired) => return Ok(mac::Response::SessionExpired),
+                    Err(e) => return Err(e.into()),
+                    Ok(v) => v,
+                };
+            self.retransmit_buffer.clear();
+            self.retransmit_buffer.extend_from_slice(self.radio_buffer.as_ref_for_read()).unwrap();
+            (tx_config, rx_windows) = (forced_tx, forced_rx);
         }
     }
 
@@ -469,6 +690,50 @@ where
     /// data. If no downlink data is available, `None` is returned.
     pub fn take_downlink(&mut self) -> Option<Downlink> {
         self.downlink.pop()
+    }
+
+    /// Return whether the last prepared uplink dropped non-empty application
+    /// data, and clear the status.
+    ///
+    /// Application data is dropped when pending MAC answers do not fit in FOpts
+    /// and are sent automatically in FPort 0 instead.
+    pub fn take_payload_dropped(&mut self) -> bool {
+        let dropped = self.payload_dropped;
+        self.payload_dropped = false;
+        dropped
+    }
+
+    /// The GPS time provided by the network in the last `DeviceTimeAns`
+    /// downlink MAC command, if any. Clears the stored value.
+    pub fn take_device_time(&mut self) -> Option<mac::DeviceTime> {
+        self.mac.take_device_time()
+    }
+
+    /// Ask the network to provide its GPS time
+    ///
+    /// Queues a `DeviceTimeReq` uplink MAC command, which is transmitted in the next
+    /// uplink's FOpts.
+    /// Networks response can be retrieved via [`take_device_time`](Self::take_device_time).
+    pub fn request_device_time(&mut self) -> Result<(), Error<R::PhyError>> {
+        self.mac.add_uplink(lorawan::maccommandcreator::DeviceTimeReqCreator::new())?;
+        Ok(())
+    }
+
+    /// The link check answer provided by the network in the last
+    /// `LinkCheckAns` downlink MAC command, if any. Clears the stored value.
+    pub fn take_link_check_answer(&mut self) -> Option<mac::LinkCheckAnswer> {
+        self.mac.take_link_check_answer()
+    }
+
+    /// Ask the network to check the link.
+    ///
+    /// Queues a `LinkCheckReq` uplink MAC command, which is transmitted in the
+    /// next uplink's FOpts.
+    /// Network's response can be retrieved via
+    /// [`take_link_check_answer`](Self::take_link_check_answer).
+    pub fn request_link_check(&mut self) -> Result<(), Error<R::PhyError>> {
+        self.mac.add_uplink(lorawan::maccommandcreator::LinkCheckReqCreator::new())?;
+        Ok(())
     }
 
     async fn window_complete(&mut self) -> Result<(), Error<R::PhyError>> {
@@ -531,13 +796,19 @@ where
                         &mut self.downlink,
                         q.snr(),
                         &rx_config.rf,
+                        &self.handler,
                     )?;
                     match Self::handle_mac_response(
+                        #[cfg(feature = "certification")]
+                        &mut self.override_periodicity,
+                        #[cfg(feature = "class-c")]
+                        &mut self.class_c,
                         &mut self.radio_buffer,
-                        &mut self.retransmit_buffer,
                         &mut self.mac,
                         &mut self.radio,
                         &mut self.rng,
+                        &mut self.store,
+                        &mut self.handler,
                         mac_response,
                         Some(rx_config),
                     )
@@ -598,19 +869,30 @@ where
                             &mut self.downlink,
                             q.snr(),
                             &rx_config.rf,
+                            &self.handler,
                         )?;
                         if let Some(response) = Self::handle_mac_response(
+                            #[cfg(feature = "certification")]
+                            &mut self.override_periodicity,
+                            #[cfg(feature = "class-c")]
+                            &mut self.class_c,
                             &mut self.radio_buffer,
-                            &mut self.retransmit_buffer,
                             &mut self.mac,
                             &mut self.radio,
                             &mut self.rng,
+                            &mut self.store,
+                            &mut self.handler,
                             mac_response,
                             Some(rx_config),
                         )
                         .await?
                         {
                             return Ok(Some(response));
+                        }
+                        // A confirmed downlink's ACK must go out right away;
+                        // it supersedes the retransmission cycle.
+                        if self.mac.has_pending_immediate_ack() {
+                            return Ok(Some(mac::Response::RxComplete));
                         }
                         maybe_timeout_fut = Some(timeout_fut);
                     }
@@ -641,10 +923,7 @@ where
         );
 
         debug!("Starting RX1 in {} ms.", rx1_start_delay);
-        // sleep or RXC. A certification answer sent in the gap (Class C)
-        // stays the in-flight uplink: its cycle completes through the
-        // send loop, and the remaining RX windows of this send serve as
-        // its best-effort RX1/RX2.
+        // Sleep or listen in RXC.
         let _ = self.between_windows(rx1_start_delay).await?;
 
         // RX1
@@ -672,7 +951,7 @@ where
             rx2_timing.offset_ms,
         );
         debug!("RX1 did not receive anything. Awaiting RX2 for {} ms.", rx2_start_delay);
-        // sleep or RXC
+        // Sleep or listen in RXC.
         let _ = self.between_windows(rx2_start_delay).await?;
 
         // RX2
@@ -691,13 +970,17 @@ where
     }
 
     /// Helper function to handle MAC responses and perform common actions
-    #[allow(unused_variables)]
+    // Split borrows: the Class C listen loop holds a timer future across this call.
+    #[allow(unused_variables, clippy::too_many_arguments)]
     async fn handle_mac_response(
+        #[cfg(feature = "certification")] periodicity_override: &mut Option<u16>,
+        #[cfg(feature = "class-c")] class_c: &mut bool,
         radio_buffer: &mut RadioBuffer<N>,
-        retransmit_buffer: &mut RadioBuffer<N>,
         mac: &mut Mac,
         radio: &mut R,
         rng: &mut G,
+        store: &mut S,
+        handler: &mut H,
         response: mac::Response,
         rx_config: Option<RxConfig>,
     ) -> Result<Option<mac::Response>, Error<R::PhyError>> {
@@ -705,48 +988,61 @@ where
         match response {
             mac::Response::NoUpdate => Ok(None),
             #[cfg(feature = "certification")]
+            mac::Response::DeviceHandler(event) => {
+                use mac::DeviceEvent;
+
+                // The MAC may have closed FPort 224, which lives in the identity blob
+                // and must be durable before the device acts on the event.
+                persist_identity(store, mac).await?;
+                match event {
+                    DeviceEvent::ResetMac => {
+                        mac.reset(true);
+                        Ok(None)
+                    }
+                    DeviceEvent::ResetDevice => {
+                        // Reset the stack and ask the application to reboot the MCU.
+                        // The stack-side reset still applies when `reboot` is a
+                        // no-op or deferred.
+                        mac.reset(false);
+                        reload_identity(store, mac).await.map_err(|_| Error::Nvm)?;
+                        *periodicity_override = None;
+                        #[cfg(feature = "class-c")]
+                        {
+                            *class_c = false;
+                        }
+                        handler.reboot();
+                        Ok(None)
+                    }
+                    DeviceEvent::TxPeriodicityChange { periodicity } => {
+                        *periodicity_override = periodicity;
+                        Ok(None)
+                    }
+                    DeviceEvent::DisableFPort224 => {
+                        // Event was already handled in MAC layer
+                        // and translated into ResetDevice.
+                        unreachable!()
+                    }
+                }
+            }
+            #[cfg(feature = "certification")]
             mac::Response::LinkCheckReq => {
                 let _ = mac.add_uplink(lorawan::maccommandcreator::LinkCheckReqCreator::new());
                 Ok(Some(mac.rx2_complete()))
             }
             #[cfg(feature = "certification")]
-            mac::Response::UplinkPrepared => {
-                let (tx_config, rx_windows, _fcnt_up) =
-                    mac.certification_setup_send::<G, N>(rng, radio_buffer)?;
-                // The answer is a regular uplink: retain it so the send loop
-                // can retransmit it per NbTrans (the radio buffer is reused
-                // for reception).
-                retransmit_buffer.clear();
-                retransmit_buffer.extend_from_slice(radio_buffer.as_ref_for_read()).unwrap();
-                let tx_duration_ms = radio
-                    .tx(tx_config, retransmit_buffer.as_ref_for_read())
-                    .await
-                    .map_err(Error::Radio)?;
-                // Stash the answer's RX windows for the send loop's
-                // UplinkPrepared arm.
-                //
-                // A gap answer's stash goes unused: this send's remaining
-                // windows serve as its best-effort RX1/RX2.
-                mac.set_pending_cert_rx(tx_duration_ms, rx_windows);
-                Ok(Some(mac::Response::UplinkPrepared))
+            mac::Response::DeviceTimeReq => {
+                let _ = mac.add_uplink(lorawan::maccommandcreator::DeviceTimeReqCreator::new());
+                Ok(Some(mac.rx2_complete()))
+            }
+            #[cfg(feature = "certification")]
+            mac::Response::UplinkStaged => {
+                // The answer stays pending and is sent on the next regular uplink.
+                Ok(None)
             }
             #[cfg(feature = "multicast")]
-            mac::Response::Multicast(mut response) => {
-                if response.is_transmit_request() {
-                    let (tx_config, _fcnt_up) =
-                        mac.multicast_setup_send::<G, N>(rng, radio_buffer)?;
-                    radio
-                        .tx(tx_config, radio_buffer.as_ref_for_read())
-                        .await
-                        .map_err(Error::Radio)?;
-                    if let Some(rx_config) = rx_config {
-                        radio.setup_rx(rx_config).await.map_err(Error::Radio)?;
-                    }
-                    // GroupSetupTransmitRequest needs to be transformed into a NewSession response
-                    if let multicast::Response::GroupSetupTransmitRequest { group_id } = response {
-                        response = multicast::Response::NewSession { group_id };
-                    }
-                }
+            mac::Response::Multicast(response) => {
+                // The setup answer is staged and sent on the next regular uplink.
+                // Report the user-facing response, if any.
                 if response.is_for_async_mc_response() {
                     Ok(Some(mac::Response::Multicast(response)))
                 } else {
@@ -770,13 +1066,19 @@ where
                         &mut self.downlink,
                         q.snr(),
                         rf_config,
+                        &self.handler,
                     );
                     Self::handle_mac_response(
+                        #[cfg(feature = "certification")]
+                        &mut self.override_periodicity,
+                        #[cfg(feature = "class-c")]
+                        &mut self.class_c,
                         &mut self.radio_buffer,
-                        &mut self.retransmit_buffer,
                         &mut self.mac,
                         &mut self.radio,
                         &mut self.rng,
+                        &mut self.store,
+                        &mut self.handler,
                         mac_response,
                         None,
                     )
@@ -787,8 +1089,11 @@ where
         Ok(response)
     }
 
-    /// When not involved in sending and RX1/RX2 windows, a class C configured device will be
-    /// listening to RXC frames. The caller is expected to be awaiting this message at all times.
+    /// Listen for the next downlink while in class C mode: the device keeps the
+    /// radio in RXC between uplinks (see [`enable_class_c`](Self::enable_class_c)),
+    /// and the caller is expected to be awaiting this message at all times.
+    /// Calling it outside class C mode is a radio error: the radio is not set
+    /// up for RXC.
     #[cfg(feature = "class-c")]
     pub async fn rxc_listen(&mut self) -> Result<ListenResponse, Error<R::PhyError>> {
         let rx_config = self.mac.get_rxc_config();
@@ -801,22 +1106,89 @@ where
                 &mut self.downlink,
                 q.snr(),
                 &rx_config.rf,
+                &self.handler,
             )?;
-            if let Some(response) = Self::handle_mac_response(
+            let response = Self::handle_mac_response(
+                #[cfg(feature = "certification")]
+                &mut self.override_periodicity,
+                #[cfg(feature = "class-c")]
+                &mut self.class_c,
                 &mut self.radio_buffer,
-                &mut self.retransmit_buffer,
                 &mut self.mac,
                 &mut self.radio,
                 &mut self.rng,
+                &mut self.store,
+                &mut self.handler,
                 mac_response,
                 Some(rx_config),
             )
-            .await?
-            {
-                return Ok(response.into());
+            .await?;
+            // Handle pending ACKs or staged package answers as regular uplinks
+            if self.mac.has_pending_immediate_ack() || self.mac.has_pending_package_answer() {
+                let empty = SendData { data: &[], fport: 0, confirmed: false };
+                let (tx_config, rx_windows, _fcnt_up) =
+                    match self.mac.send::<G, N>(&mut self.rng, &mut self.radio_buffer, &empty) {
+                        Err(mac::Error::SessionExpired) => {
+                            return Ok(ListenResponse::SessionExpired);
+                        }
+                        Err(e) => return Err(e.into()),
+                        Ok(v) => v,
+                    };
+                self.retransmit_buffer.clear();
+                self.retransmit_buffer
+                    .extend_from_slice(self.radio_buffer.as_ref_for_read())
+                    .unwrap();
+                // A downlink received in the ACK's own windows is queued for
+                // [`take_downlink`](Self::take_downlink).
+                let _ = self.run_uplink_cycle(tx_config, rx_windows).await?;
             }
+            let Some(response) = response else {
+                continue;
+            };
+            return Ok(response.into());
         }
     }
+}
+
+/// Load the persisted identity into `mac`. No-op without a store.
+async fn reload_identity<S: NonVolatileStore>(
+    store: &mut S,
+    mac: &mut Mac,
+) -> core::result::Result<(), S::Error> {
+    if S::PERSISTENT {
+        let mut buf = [0u8; MAX_BLOB_LEN];
+        let identity = match store.load(NvmRegion::Identity, &mut buf).await? {
+            Some(n) => PersistentIdentity::decode(&buf[..n]).unwrap_or_default(),
+            None => PersistentIdentity::default(),
+        };
+        mac.set_identity(identity);
+    }
+    Ok(())
+}
+
+/// Write the identity blob unless the store already holds identical bytes,
+/// sparing flash when nothing changed. No-op without a store.
+async fn persist_identity<S: NonVolatileStore, RE>(
+    store: &mut S,
+    mac: &Mac,
+) -> Result<(), Error<RE>> {
+    if S::PERSISTENT
+        && let Some(identity) = mac.identity()
+    {
+        let mut blob = [0u8; MAX_BLOB_LEN];
+        let len = identity.encode(&mut blob);
+        let mut current = [0u8; MAX_BLOB_LEN];
+        if let Ok(Some(n)) = store.load(NvmRegion::Identity, &mut current).await
+            && current[..n] == blob[..len]
+        {
+            return Ok(());
+        }
+        store.save(NvmRegion::Identity, &blob[..len]).await.map_err(|_| {
+            warn!("nvm: saving the identity failed");
+            Error::Nvm
+        })?;
+    }
+    Ok(())
 }
 
 /// Timing for one receive window: when to start radio setup relative to the
@@ -849,10 +1221,14 @@ pub trait Timings {
     /// preamble timeout.
     fn get_rx_window_timing(&self, rf: &RfConfig) -> RxWindowTiming {
         const PREAMBLE_SYMBOLS: u16 = 13;
+        let bb = match rf.modulation.lora() {
+            Some(bb) => bb,
+            None => unimplemented!("non-LoRa receive window timing"),
+        };
         RxWindowTiming {
             offset_ms: -(self.get_rx_window_lead_time_ms().min(i32::MAX as u32) as i32),
             timeout_symbols: PREAMBLE_SYMBOLS
-                .saturating_add(rf.bb.delay_in_symbols_ceil(self.get_rx_window_buffer())),
+                .saturating_add(bb.delay_in_symbols_ceil(self.get_rx_window_buffer())),
         }
     }
 }

@@ -5,6 +5,7 @@
 //! * DevStatusReq (2.5.1)
 //! * RXTimingSetupReq (2.5.5)
 //! * LinkCheckReq (2.5.7)
+//! * DeviceTimeReq (2.5.10)
 //! * RxAppCnt (certification protocol)
 //!
 //! Region-specific tests (in separate files):
@@ -16,288 +17,219 @@
 //! * TXParamSetupReq (2.5.6)
 //! * LinkADRReq (2.5.8)
 //! * DutyCycleReq (2.5.9)
-//! * DeviceTimeReq (2.5.10)
-use super::util;
-use crate::async_device::SendResponse;
-use crate::radio::RfConfig;
-use crate::test_util::{Uplink, get_crypto, get_dev_addr};
-use core::num::NonZeroU8;
+use super::{decrypt_uplink, net, util};
+use crate::DeviceHandler;
+use crate::test_util::Uplink;
+use net::{ExchangeAction, Net, Pkt};
+use std::sync::atomic::Ordering;
 
-use lorawan::creator::{DataFrame, Payload};
 use lorawan::maccommands::parse_uplink_mac_commands;
-use lorawan::parser::{DataFrameType, FrmPayload};
+use lorawan::parser::FrmPayload;
 
-use std::sync::Arc;
-use tokio::sync::Mutex;
+/// Check an uplink is a certification answer (FPort 224) with `payload`.
+pub(super) fn assert_cp_answer(uplink: &Uplink, payload: &[u8]) {
+    let mut uplink = uplink.clone();
+    let dl = decrypt_uplink(&mut uplink);
+    assert_eq!(dl.f_port(), Some(224));
+    assert_eq!(dl.frm_payload(), FrmPayload::Data(payload));
+}
 
-use super::{build_mac, build_packet, decrypt_uplink};
+#[derive(Clone)]
+struct FirmwareHandler {
+    version: [u8; 4],
+}
+
+impl crate::DeviceHandler for FirmwareHandler {
+    fn firmware_version(&self) -> [u8; 4] {
+        self.version
+    }
+}
+
+#[tokio::test]
+async fn dut_versions_reports_application_firmware_version() {
+    let handler = FirmwareHandler { version: [2, 3, 4, 5] };
+    assert_eq!(handler.firmware_version(), [2, 3, 4, 5]);
+
+    let (radio, timer, device) = util::setup_with_session_and_handler(handler);
+    let mut net = Net::new(radio, timer, device).await;
+
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::cp_cmd("7f"))).await;
+    r.expect_rx_complete();
+    assert_eq!(r.uplinks().len(), 2, "DutVersionsReq must be answered");
+
+    let mut uplink = r.uplink(1).clone();
+    let dl = decrypt_uplink(&mut uplink);
+    assert_eq!(dl.f_port(), Some(224));
+    let FrmPayload::Data(data) = dl.frm_payload() else {
+        panic!("expected a data payload");
+    };
+    assert_eq!(data[0], 0x7f);
+    assert_eq!(&data[1..5], &[2, 3, 4, 5]);
+}
+
+#[tokio::test]
+async fn dut_versions_without_nvm_reports_lorawan_1_0_2() {
+    let (radio, timer, device) = util::setup_with_session();
+    let mut net = Net::new(radio, timer, device).await;
+
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::cp_cmd("7f"))).await;
+    r.expect_rx_complete();
+    assert_eq!(r.uplinks().len(), 2, "DutVersionsReq must be answered");
+
+    assert_cp_answer(r.uplink(1), &[0x7f, 0, 0, 0, 0, 1, 0, 2, 0, 2, 1, 0, 3]);
+}
 
 #[tokio::test]
 /// 2.5.1. DevStatusReq test
 /// Same scenario is used for all regions.
 async fn eu868_devstatusreq_test() {
     let (radio, timer, mut device) =
-        util::session_with_region(crate::region::EU868::new_eu868().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
-
+        util::session_with_region_and_battery(crate::region::EU868::new_eu868().into(), 170);
     device.radio.set_snr(-15);
+    let mut net = Net::new(radio, timer, device).await;
 
-    // Step 1: send uplink, TCL responds with CP:DevStatusReq
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 1, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    // Step 1: send uplink, TCL responds with MAC:DevStatusReq
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("06"))).await;
+    r.expect_downlink_received();
 
-    timer.fire_most_recent().await;
-    fn fp_devstatusreq(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_mac(buf, "06", 1)
-    }
-    radio.handle_rxtx(fp_devstatusreq).await;
+    let expected_ans = [0x06, 170, net.device().radio.snr_scaled()];
 
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(1)) => {}
-        _ => panic!(),
-    }
-
-    // TODO: Battery value is hardcoded to 255 in MAC for now
-    let expected_ans = [0x06, 255, device.radio.snr_scaled()];
-
-    // Check whether uplink has been populated with requested MAC:DevstatusAns command
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        assert_eq!(parse_uplink_mac_commands(data).count(), 1);
-        assert_eq!(session.uplink.mac_commands(), &expected_ans);
-    }
+    // Check whether uplink has been populated with requested MAC:DevStatusAns command
+    let session = net.device().mac.get_session().unwrap();
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 1);
+    assert_eq!(data, &expected_ans);
 
     // Step 2: send uplink, check whether DevStatusAns is present in MAC
-    let complete = send_await_complete.clone();
-    let _task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 1, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
-    timer.fire_most_recent().await;
-
-    // Check whether sent uplink contained required DevStatusAns data
-    let mut uplink = radio.get_last_uplink().await;
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
+    r.expect_rx_complete();
+    let mut uplink = r.uplink(0).clone();
     assert_eq!(decrypt_uplink(&mut uplink).fhdr().f_opts(), &expected_ans);
+
+    // Step 3: a downlink without DevStatusReq does not read the battery
+    let r = net.exchange(&[1, 2, 3], 2, false, ExchangeAction::rx1(Pkt::app(1, &[0xAA]))).await;
+    r.expect_downlink_received();
+    assert_eq!(net.device().handler.battery_reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 /// 2.5.5. RxTimingSetup test
 /// Same scenario is used for all regions.
 async fn rxtimingsetup_eu868() {
-    let (radio, timer, mut device) =
+    let (radio, timer, device) =
         util::session_with_region(crate::region::EU868::new_eu868().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let mut net = Net::new(radio, timer, device).await;
 
-    // Step 1: send uplink, TCL responds with CP:DevStatusReq
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 1, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    // Step 1: send uplink, TCL responds with RXTimingSetupReq del=15
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("080F"))).await;
+    r.expect_downlink_received();
 
-    timer.fire_most_recent().await;
-    // RXTimingSetupReq del=15
-    fn fp_rxtimingsetupreq(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_mac(buf, "080F", 1)
-    }
-    radio.handle_rxtx(fp_rxtimingsetupreq).await;
-
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(1)) => {}
-        _ => panic!(),
-    }
-
-    // Check whether uplink has been populated with requested MAC:DevstatusAns command
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        assert_eq!(parse_uplink_mac_commands(data).count(), 1);
-        assert_eq!(session.uplink.mac_commands(), [0x08]);
-    }
+    // Check whether uplink has been populated with the RXTimingSetupAns
+    let session = net.device().mac.get_session().unwrap();
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 1);
+    assert_eq!(data, [0x08]);
 
     // Step 2: send uplink, check whether response is present in MAC
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 2, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
-
-    // RX1
-    timer.fire_most_recent().await;
-    radio.handle_timeout().await;
-
-    // RX2
-    timer.fire_most_recent().await;
-    radio.handle_timeout().await;
-
-    let (mut device, response) = task.await.unwrap();
-
-    // Check whether sent uplink contained required DevStatusAns data
-    let mut uplink = radio.get_last_uplink().await;
+    let r = net.exchange(&[1, 2, 3], 2, false, ExchangeAction::none()).await;
+    r.expect_rx_complete();
+    let mut uplink = r.uplink(0).clone();
     assert_eq!(decrypt_uplink(&mut uplink).fhdr().f_opts(), [0x08]);
 
-    match response {
-        Ok(SendResponse::RxComplete) => (),
-        _ => panic!(),
-    }
+    // The answer is repeated until a downlink arrives
+    let session = net.device().mac.get_session().unwrap();
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 1);
+    assert_eq!(data, [0x08]);
 
-    // Check whether uplink still contains required data
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        assert_eq!(parse_uplink_mac_commands(data).count(), 1);
-        assert_eq!(session.uplink.mac_commands(), [0x08]);
-    }
-
-    // Step 3: trigger uplink with no data
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[], 2, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
-
-    fn fp_echopayloadreq(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_packet(buf, "08010203", 2)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(fp_echopayloadreq).await;
-    // The EchoIncPayloadAns is a regular uplink: it opens its own RX
-    // windows.
-    timer.fire_when_armed(5).await; // answer RX1 start
-    radio.handle_timeout().await; // answer RX1 end
-    timer.fire_most_recent().await; // answer RX2 start
-    radio.handle_timeout().await; // answer RX2 end
-    let (device, response) = task.await.unwrap();
-
-    match response {
-        Ok(SendResponse::RxComplete) => {}
-        _ => panic!(),
-    }
-
+    // Step 3: trigger uplink with no data, TCL responds with
+    // CP:EchoPayloadReq. The EchoIncPayloadAns is a regular uplink: it
+    // opens its own RX windows.
+    let r = net.exchange(&[], 2, false, ExchangeAction::rx1(Pkt::cp_cmd("08010203"))).await;
+    r.expect_rx_complete();
     // The answer was transmitted inside the uplink's RX window
-    let mut uplink = radio.get_last_uplink().await;
-    let dl = decrypt_uplink(&mut uplink);
-    assert_eq!(dl.f_port(), Some(224));
-    assert_eq!(dl.frm_payload(), FrmPayload::Data(&[0x08, 0x02, 0x03, 0x04]));
+    assert_eq!(r.uplinks().len(), 2);
+    assert_cp_answer(r.uplink(1), &[0x08, 0x02, 0x03, 0x04]);
 
     // Check that uplink has been cleared after receiving frame
-    // Check whether uplink still contains required data
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        assert_eq!(parse_uplink_mac_commands(data).count(), 0);
-    }
+    let session = net.device().mac.get_session().unwrap();
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 0);
 }
 
 #[tokio::test]
 /// 2.5.7. LinkCheckReq test
 /// Same scenario is used for all regions.
 async fn eu868_linkcheckreq_test() {
-    let (radio, timer, mut device) =
+    let (radio, timer, device) =
         util::session_with_region(crate::region::EU868::new_eu868().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let mut net = Net::new(radio, timer, device).await;
 
     // Step 1: send uplink, TCL responds with CP:LinkCheckReq
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 1, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
-
-    timer.fire_most_recent().await;
-    fn fp_linkcheckreq(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_packet(buf, "20", 1)
-    }
-    radio.handle_rxtx(fp_linkcheckreq).await;
-
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        // TODO: LinkCheckReq should be triggered automatically or not?
-        Ok(SendResponse::RxComplete) => {}
-        _ => panic!(),
-    }
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::cp_cmd("20"))).await;
+    // TODO: LinkCheckReq should be triggered automatically or not?
+    r.expect_rx_complete();
 
     // Check whether uplink has been populated with requested MAC:LinkCheckReq command
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        assert_eq!(parse_uplink_mac_commands(data).count(), 1);
-        assert_eq!(session.uplink.mac_commands(), &[0x2]);
-    }
+    let session = net.device().mac.get_session().unwrap();
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 1);
+    assert_eq!(data, &[0x2]);
 
     // Step 2: trigger uplink with no data, TCL responds with MAC:LinkCheckAns
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[], 2, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
-
-    fn tcl_mac_linkcheckans(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_mac(buf, "020301", 2)
-    }
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(tcl_mac_linkcheckans).await;
-    let (mut device, response) = task.await.unwrap();
-
-    match response {
-        Ok(SendResponse::DownlinkReceived(2)) => {}
-        _ => panic!(),
-    }
-
-    // Check whether previous uplink contains required LinkCheckReq command
-    let mut uplink = radio.get_last_uplink().await;
+    let r = net.exchange(&[], 2, false, ExchangeAction::rx1(Pkt::mac("020301"))).await;
+    r.expect_downlink_received();
+    // Check whether the uplink contained the LinkCheckReq command
+    let mut uplink = r.uplink(0).clone();
     assert_eq!(decrypt_uplink(&mut uplink).fhdr().f_opts(), [0x2]);
 
     // Step 3: Trigger empty uplink, TCL responds with FP:EchoPayloadReq
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    let r = net.exchange(&[], 3, false, ExchangeAction::rx1(Pkt::cp_cmd("08010203"))).await;
+    r.expect_rx_complete();
 
-    fn fp_echopayloadreq(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_packet(buf, "08010203", 3)
-    }
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(fp_echopayloadreq).await;
-    // The EchoIncPayloadAns is a regular uplink: it opens its own RX
-    // windows.
-    timer.fire_when_armed(4).await; // answer RX1 start
-    radio.handle_timeout().await; // answer RX1 end
-    timer.fire_most_recent().await; // answer RX2 start
-    radio.handle_timeout().await; // answer RX2 end
-    let (_device, response) = task.await.unwrap();
+    // Step 4: DUT automatically responded with FP:EchoPayloadAns
+    assert_eq!(r.uplinks().len(), 2);
+    assert_cp_answer(r.uplink(1), &[0x08, 0x02, 0x03, 0x04]);
+}
 
-    match response {
-        Ok(SendResponse::RxComplete) => {}
-        _ => panic!(),
-    }
+#[tokio::test]
+/// 2.5.10. DeviceTimeReq test
+/// Same scenario is used for all regions.
+///
+/// The DUT is triggered to send a `DeviceTimeReq` MAC command, answers the
+/// network's `DeviceTimeAns` with the provided GPS time, and makes that time
+/// available to the application via `take_device_time`.
+async fn eu868_devicetimereq_test() {
+    let (radio, timer, device) =
+        util::session_with_region(crate::region::EU868::new_eu868().into());
+    let mut net = Net::new(radio, timer, device).await;
 
-    // Step 4: DUT will automatically respond with FP:EchoPayloadAns
-    let _complete = send_await_complete.clone();
+    // Step 1: send uplink, TCL responds with CP:DeviceTimeReq
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::cp_cmd("21"))).await;
+    r.expect_rx_complete();
 
-    let mut uplink = radio.get_last_uplink().await;
-    let dl = decrypt_uplink(&mut uplink);
-    assert_eq!(dl.f_port(), Some(224));
-    assert_eq!(dl.frm_payload(), FrmPayload::Data(&[0x08, 0x02, 0x03, 0x04]));
+    // Check whether uplink has been populated with requested MAC:DeviceTimeReq command
+    let session = net.device().mac.get_session().unwrap();
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 1);
+    assert_eq!(data, &[0x0D]);
+
+    // Step 2: trigger uplink with no data, TCL responds with MAC:DeviceTimeAns.
+    // DeviceTimeAns = CID 0x0D + seconds (4 LE) + fraction (1/256 s).
+    // Seconds 0x01020304, fraction 0x80.
+    let r = net.exchange(&[], 2, false, ExchangeAction::rx1(Pkt::mac("0D0403020180"))).await;
+    r.expect_downlink_received();
+    // Check whether the uplink contained the DeviceTimeReq command
+    let mut uplink = r.uplink(0).clone();
+    assert_eq!(decrypt_uplink(&mut uplink).fhdr().f_opts(), [0x0D]);
+
+    // The device exposes the GPS time provided by the network.
+    assert_eq!(
+        net.device().take_device_time(),
+        Some(crate::mac::DeviceTime { seconds: 0x01020304, fraction: 0x80 })
+    );
+    // The value is consumed by the read.
+    assert_eq!(net.device().take_device_time(), None);
 }
 
 #[tokio::test]
@@ -314,155 +246,51 @@ async fn eu868_rxappcnt_test() {
     let (radio, timer, mut device) =
         util::session_with_region(crate::region::EU868::new_eu868().into());
     device.enable_class_c();
-
-    /// Build a downlink of a given shape: `fport > 0` carries `data` on
-    /// that port; `fport == 0` is a FPort-0 frame with an empty
-    /// MAC-command payload; `fport == 0xFF` has neither a FPort nor a
-    /// FRMPayload.
-    fn build_downlink(buf: &mut [u8], fport: u8, ack: bool, fcnt: u16, data: &[u8]) -> usize {
-        let frame = DataFrame {
-            frame_type: DataFrameType::UnconfirmedDown,
-            dev_addr: get_dev_addr(),
-            ack,
-            fcnt: fcnt.into(),
-            payload: match fport {
-                0xFF => Payload::None,
-                0 => Payload::MacCommands(&[]),
-                p => Payload::Data { f_port: NonZeroU8::new(p).unwrap(), data },
-            },
-            ..Default::default()
-        };
-        frame.build_into(buf, &get_crypto(), Some(&get_crypto())).unwrap().len()
-    }
+    let mut net = Net::new(radio, timer, device).await;
 
     // Downlink 1: FPort 3 without the ACK bit: application data, counted.
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        (device, response)
-    });
-    timer.fire_most_recent().await; // RX1 start
-    fn dl_fport3_noack(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_downlink(buf, 3, false, 1, &[1, 2, 3])
-    }
-    radio.handle_rxtx(dl_fport3_noack).await;
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(1)) => {}
-        _ => panic!("expected DownlinkReceived, got {response:?}"),
-    }
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::app(3, &[1, 2, 3]))).await;
+    r.expect_downlink_received();
 
     // Downlink 2: FPort 3 with the ACK bit: application data, counted.
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        (device, response)
-    });
-    timer.fire_most_recent().await; // RX1 start
-    fn dl_fport3_ack(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_downlink(buf, 3, true, 2, &[1, 2, 3])
-    }
-    radio.handle_rxtx(dl_fport3_ack).await;
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(2)) => {}
-        _ => panic!("expected DownlinkReceived, got {response:?}"),
-    }
+    let r = net
+        .exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::app(3, &[1, 2, 3]).ack()))
+        .await;
+    r.expect_downlink_received();
 
     // Downlink 3: FPort 0, empty MAC-command payload, no ACK bit:
     // not counted.
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        (device, response)
-    });
-    timer.fire_most_recent().await; // RX1 start
-    fn dl_fport0_noack(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_downlink(buf, 0, false, 3, &[])
-    }
-    radio.handle_rxtx(dl_fport0_noack).await;
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(3)) => {}
-        _ => panic!("expected DownlinkReceived, got {response:?}"),
-    }
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac(""))).await;
+    r.expect_downlink_received();
 
     // Downlink 4: FPort 0, empty MAC-command payload, ACK bit:
     // counted as an applicative downlink.
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        (device, response)
-    });
-    timer.fire_most_recent().await; // RX1 start
-    fn dl_fport0_ack(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_downlink(buf, 0, true, 4, &[])
-    }
-    radio.handle_rxtx(dl_fport0_ack).await;
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(4)) => {}
-        _ => panic!("expected DownlinkReceived, got {response:?}"),
-    }
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac("").ack())).await;
+    r.expect_downlink_received();
 
     // Downlink 5: no FPort and no FRMPayload, no ACK bit: not counted.
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        (device, response)
-    });
-    timer.fire_most_recent().await; // RX1 start
-    fn dl_bare_noack(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_downlink(buf, 0xFF, false, 5, &[])
-    }
-    radio.handle_rxtx(dl_bare_noack).await;
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(5)) => {}
-        _ => panic!("expected DownlinkReceived, got {response:?}"),
-    }
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::empty())).await;
+    r.expect_downlink_received();
 
     // Downlink 6: no FPort and no FRMPayload, ACK bit: counted as an
     // applicative downlink.
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        (device, response)
-    });
-    timer.fire_most_recent().await; // RX1 start
-    fn dl_bare_ack(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_downlink(buf, 0xFF, true, 6, &[])
-    }
-    radio.handle_rxtx(dl_bare_ack).await;
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(6)) => {}
-        _ => panic!("expected DownlinkReceived, got {response:?}"),
-    }
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::empty().ack())).await;
+    r.expect_downlink_received();
 
-    // Downlink 7: CP-CMD RxAppCntReq (FPort 224): counted. The answer
-    // reports the number of counted downlinks so far, i.e. 5 (downlinks
-    // 1, 2, 4, 6 and 7).
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        (device, response)
-    });
-    fn dl_rxappcntreq(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_downlink(buf, 224, false, 7, &[0x09])
-    }
-    radio.handle_rxtx(dl_rxappcntreq).await;
-    timer.fire_most_recent().await; // RX1 start
-    radio.handle_timeout().await; // RX1 end
-    timer.fire_most_recent().await; // RX2 start
-    radio.handle_timeout().await; // RX2 end
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::RxComplete) => {}
-        _ => panic!("expected RxComplete, got {response:?}"),
-    }
-
-    let mut uplink = radio.get_last_uplink().await;
-    let dl = decrypt_uplink(&mut uplink);
-    assert_eq!(dl.f_port(), Some(224));
-    assert_eq!(dl.frm_payload(), FrmPayload::Data(&[0x09, 0x05, 0x00]));
+    // Downlink 7: CP-CMD RxAppCntReq (FPort 224) in the TX->RX1 gap:
+    // counted. The answer reports the number of counted downlinks so far,
+    // i.e. 5 (downlinks 1, 2, 4, 6 and 7), and is transmitted in the gap.
+    // The answer then runs its own RX1/RX2 windows.
+    let r = net
+        .exchange(&[1, 2, 3], 3, false, ExchangeAction::none().rxc_after(0, Pkt::cp_cmd("09")))
+        .await;
+    r.expect_rx_complete();
+    assert_eq!(r.uplinks().len(), 2);
+    assert_cp_answer(r.uplink(1), &[0x09, 0x05, 0x00]);
 
     // Final state: 5 applicative downlinks counted, and the answer
     // consumed exactly one FCntUp.
-    let session = device.mac.get_session().unwrap();
+    let session = net.device().mac.get_session().unwrap();
     assert_eq!(session.rx_app_cnt, 5);
     assert_eq!(session.fcnt_up, 8);
 }

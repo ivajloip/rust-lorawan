@@ -12,6 +12,8 @@ use crate::mod_params::*;
 use crate::mod_traits::IrqState;
 use crate::{InterfaceVariant, RadioKind, SpiInterface};
 use lora_modulation::BaseBandModulationParams;
+#[cfg(feature = "lorawan-radio")]
+use lorawan_device::async_device::radio::ModulationSupport;
 mod variant;
 pub use variant::*;
 
@@ -230,6 +232,10 @@ where
     // The sx126x keeps its configuration across a warm-start sleep, so the
     // stack can use the low-current retention sleep between receive windows.
     const SUPPORTS_WARM_START: bool = true;
+
+    // TODO: chip also supports GFSK and LR-FHSS.
+    #[cfg(feature = "lorawan-radio")]
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
 
     const MAX_SINGLE_RX_SYMBOLS: u16 = SX126X_MAX_LORA_SYMB_NUM_TIMEOUT as u16;
 
@@ -780,11 +786,7 @@ where
         self.intf.iv.await_irq().await
     }
 
-    async fn get_irq_state(
-        &mut self,
-        radio_mode: RadioMode,
-        cad_activity_detected: Option<&mut bool>,
-    ) -> Result<Option<IrqState>, RadioError> {
+    async fn get_irq_state(&mut self, radio_mode: RadioMode) -> Result<Option<IrqState>, RadioError> {
         let op_code = [OpCode::GetIrqStatus.value()];
         let mut irq_status = [0x00u8, 0x00u8];
         // Assuming intf.read_with_status is an existing async method that reads the IRQ status.
@@ -847,10 +849,11 @@ where
             }
             RadioMode::ChannelActivityDetection => {
                 if IrqMask::CADDone.is_set(irq_flags) {
-                    if let Some(detected) = cad_activity_detected {
-                        *detected = IrqMask::CADActivityDetected.is_set(irq_flags);
-                    }
-                    return Ok(Some(IrqState::Done));
+                    return Ok(Some(if IrqMask::CADActivityDetected.is_set(irq_flags) {
+                        IrqState::CadDetected
+                    } else {
+                        IrqState::Done
+                    }));
                 }
             }
             RadioMode::Sleep | RadioMode::Standby | RadioMode::Listen => {
@@ -876,10 +879,9 @@ where
     async fn process_irq_event(
         &mut self,
         radio_mode: RadioMode,
-        cad_activity_detected: Option<&mut bool>,
         clear_interrupts: bool,
     ) -> Result<Option<IrqState>, RadioError> {
-        let irq_state = self.get_irq_state(radio_mode, cad_activity_detected).await;
+        let irq_state = self.get_irq_state(radio_mode).await;
 
         if clear_interrupts {
             self.clear_irq_status().await?;

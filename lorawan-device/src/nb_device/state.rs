@@ -112,6 +112,7 @@ impl State {
         RNG: RngCore,
         const N: usize,
         const D: usize,
+        H: crate::DeviceHandler,
     >(
         self,
         mac: &mut Mac,
@@ -120,6 +121,7 @@ impl State {
         buf: &mut RadioBuffer<N>,
         retransmit_buf: &mut RadioBuffer<N>,
         dl: &mut Vec<Downlink, D>,
+        handler: &mut H,
         event: Event<'_, R>,
     ) -> (Self, Result<Response, super::Error<R>>) {
         match self {
@@ -128,9 +130,16 @@ impl State {
             }
             State::SendingData(s) => s.handle_event::<R, N>(mac, radio, event),
             State::WaitingForRxWindow(s) => s.handle_event::<R, N>(mac, radio, event),
-            State::WaitingForRx(s) => {
-                s.handle_event::<R, RNG, N, D>(mac, radio, rng, buf, retransmit_buf, event, dl)
-            }
+            State::WaitingForRx(s) => s.handle_event::<R, RNG, N, D, H>(
+                mac,
+                radio,
+                rng,
+                buf,
+                retransmit_buf,
+                handler,
+                event,
+                dl,
+            ),
             State::WaitingForRetransmitTimeout(s) => {
                 s.handle_event::<R, RNG, N>(mac, radio, rng, retransmit_buf, event)
             }
@@ -158,15 +167,15 @@ impl Idle {
 
         let response = match event {
             // tolerate unexpected timeout
-            Event::Join(creds) => {
-                let (tx_config, rx_windows, dev_nonce) = mac.join_otaa::<RNG, N>(rng, creds, buf);
-                IntermediateResponse::RadioTx((
+            Event::Join(creds) => match mac.join_otaa::<RNG, N>(rng, creds, buf) {
+                Err(e) => IntermediateResponse::EarlyReturn(Err(e.into())),
+                Ok((tx_config, rx_windows, dev_nonce)) => IntermediateResponse::RadioTx((
                     Frame::Join,
                     tx_config,
                     rx_windows,
                     dev_nonce as u32,
-                ))
-            }
+                )),
+            },
             Event::TimeoutFired => IntermediateResponse::EarlyReturn(Ok(Response::NoUpdate)),
             Event::RadioEvent(_radio_event) => {
                 IntermediateResponse::EarlyReturn(Err(Error::RadioEventWhileIdle.into()))
@@ -174,6 +183,9 @@ impl Idle {
             Event::SendDataRequest(send_data) => {
                 let tx_config = mac.send::<RNG, N>(rng, buf, &send_data);
                 match tx_config {
+                    Err(mac::Error::SessionExpired) => {
+                        IntermediateResponse::EarlyReturn(Ok(Response::SessionExpired))
+                    }
                     Err(e) => IntermediateResponse::EarlyReturn(Err(e.into())),
                     Ok((tx_config, rx_windows, fcnt_up)) => {
                         // Retain a copy of the built frame for NbTrans
@@ -197,14 +209,14 @@ impl Idle {
                             // intermediate state where we wait for Join to complete sending
                             // allows for asynchronous sending
                             radio::Response::Txing => (
-                                State::SendingData(SendingData { frame, rx_windows }),
+                                State::SendingData(SendingData { frame, rx_windows, fcnt_up }),
                                 Ok(Response::UplinkSending(fcnt_up)),
                             ),
                             // directly jump to waiting for RxWindow
                             // allows for synchronous sending
-                            radio::Response::TxDone(ms) => {
-                                data_rxwindow1_timeout::<R, N>(frame, rx_windows, mac, radio, ms)
-                            }
+                            radio::Response::TxDone(ms) => data_rxwindow1_timeout::<R, N>(
+                                frame, rx_windows, fcnt_up, mac, radio, ms,
+                            ),
                             _ => (State::Idle(self), Err(Error::UnexpectedRadioResponse.into())),
                         }
                     }
@@ -219,6 +231,8 @@ impl Idle {
 pub struct SendingData {
     frame: Frame,
     rx_windows: RxWindows,
+    /// The FCntUp of the prepared uplink frame
+    fcnt_up: u32,
 }
 
 impl SendingData {
@@ -239,6 +253,7 @@ impl SendingData {
                             radio::Response::TxDone(ms) => data_rxwindow1_timeout::<R, N>(
                                 self.frame,
                                 self.rx_windows,
+                                self.fcnt_up,
                                 mac,
                                 radio,
                                 ms,
@@ -267,6 +282,7 @@ pub struct WaitingForRxWindow {
     frame: Frame,
     rx_windows: RxWindows,
     window: Rx,
+    fcnt_up: u32,
 }
 
 impl WaitingForRxWindow {
@@ -304,6 +320,7 @@ impl WaitingForRxWindow {
                                 rx_windows: self.rx_windows,
                                 window: self.window,
                                 rf_config,
+                                fcnt_up: self.fcnt_up,
                             }),
                             Ok(Response::TimeoutRequest(window_close)),
                         )
@@ -333,6 +350,7 @@ pub struct WaitingForRx {
     rx_windows: RxWindows,
     window: Rx,
     rf_config: radio::RfConfig,
+    fcnt_up: u32,
 }
 
 impl WaitingForRx {
@@ -342,6 +360,7 @@ impl WaitingForRx {
         RNG: RngCore,
         const N: usize,
         const D: usize,
+        H: crate::DeviceHandler,
     >(
         self,
         mac: &mut Mac,
@@ -349,6 +368,7 @@ impl WaitingForRx {
         rng: &mut RNG,
         buf: &mut RadioBuffer<N>,
         retransmit_buf: &mut RadioBuffer<N>,
+        handler: &mut H,
         event: Event<'_, R>,
         dl: &mut Vec<Downlink, D>,
     ) -> (State, Result<Response, super::Error<R>>) {
@@ -369,10 +389,15 @@ impl WaitingForRx {
                                     Err(Error::BufferTooSmall.into()),
                                 );
                             }
-                            let response =
-                                mac.handle_rx::<N, D>(buf, dl, quality.snr(), &self.rf_config);
+                            let response = mac.handle_rx::<N, D>(
+                                buf,
+                                dl,
+                                quality.snr(),
+                                &self.rf_config,
+                                handler,
+                            );
                             #[cfg(feature = "certification")]
-                            if let mac::Response::UplinkPrepared = response {
+                            if let mac::Response::UplinkStaged = response {
                                 // Transmit the certification answer in place,
                                 // like a regular uplink.
                                 return self.answer_certification_uplink(
@@ -383,7 +408,14 @@ impl WaitingForRx {
                                     retransmit_buf,
                                 );
                             }
-                            self.complete_or_retransmit(response, mac, radio, rng, retransmit_buf)
+                            self.complete_or_retransmit(
+                                response,
+                                mac,
+                                radio,
+                                rng,
+                                retransmit_buf,
+                                handler,
+                            )
                         }
                         _ => (State::WaitingForRx(self), Ok(Response::NoUpdate)),
                     },
@@ -406,6 +438,7 @@ impl WaitingForRx {
                                 frame: self.frame,
                                 rx_windows: self.rx_windows,
                                 window: Rx::_2(t2),
+                                fcnt_up: self.fcnt_up,
                             }),
                             Ok(Response::TimeoutRequest(t2)),
                         )
@@ -414,7 +447,14 @@ impl WaitingForRx {
                     // the frame while NbTrans allows it
                     Rx::_2(_) => {
                         let response = mac.rx2_complete();
-                        self.complete_or_retransmit(response, mac, radio, rng, retransmit_buf)
+                        self.complete_or_retransmit(
+                            response,
+                            mac,
+                            radio,
+                            rng,
+                            retransmit_buf,
+                            handler,
+                        )
                     }
                 }
             }
@@ -448,13 +488,19 @@ impl WaitingForRx {
     /// oversized downlink): if the MAC wants to retransmit the current frame
     /// (NbTrans), re-arm the radio with the retained copy; otherwise complete
     /// the uplink cycle.
-    fn complete_or_retransmit<R: radio::PhyRxTx + Timings, RNG: RngCore, const N: usize>(
+    fn complete_or_retransmit<
+        R: radio::PhyRxTx + Timings,
+        RNG: RngCore,
+        const N: usize,
+        H: crate::DeviceHandler,
+    >(
         self,
         response: mac::Response,
         mac: &mut Mac,
         radio: &mut R,
         rng: &mut RNG,
         retransmit_buf: &mut RadioBuffer<N>,
+        handler: &mut H,
     ) -> (State, Result<Response, super::Error<R>>) {
         match response {
             mac::Response::Retransmit => {
@@ -465,22 +511,51 @@ impl WaitingForRx {
                 let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
                 match radio.handle_event(event) {
                     Ok(radio::Response::Txing) => (
-                        State::SendingData(SendingData { frame: self.frame, rx_windows }),
-                        Ok(Response::UplinkSending(mac.get_fcnt_up().unwrap())),
+                        State::SendingData(SendingData {
+                            frame: self.frame,
+                            rx_windows,
+                            fcnt_up: self.fcnt_up,
+                        }),
+                        Ok(Response::UplinkSending(self.fcnt_up)),
                     ),
-                    Ok(radio::Response::TxDone(ms)) => {
-                        data_rxwindow1_timeout::<R, N>(self.frame, rx_windows, mac, radio, ms)
-                    }
+                    Ok(radio::Response::TxDone(ms)) => data_rxwindow1_timeout::<R, N>(
+                        self.frame,
+                        rx_windows,
+                        self.fcnt_up,
+                        mac,
+                        radio,
+                        ms,
+                    ),
                     _ => (State::WaitingForRx(self), Err(Error::UnexpectedRadioResponse.into())),
                 }
             }
             // A confirmed repetition: wait RETRANSMIT_TIMEOUT before re-arming TX.
-            mac::Response::RetransmitConfirmed => {
-                self.wait_after_rx2(RetransmitTimeoutAction::Retransmit(self.frame), radio, rng)
-            }
+            mac::Response::RetransmitConfirmed => self.wait_after_rx2(
+                RetransmitTimeoutAction::Retransmit(self.frame, self.fcnt_up),
+                radio,
+                rng,
+            ),
             // NoAck: wait a random RETRANSMIT_TIMEOUT after RX2 closes, then
             // report it.
             mac::Response::NoAck => self.wait_after_rx2(RetransmitTimeoutAction::NoAck, radio, rng),
+            #[cfg(feature = "certification")]
+            mac::Response::DeviceHandler(event) => {
+                match event {
+                    mac::DeviceEvent::ResetDevice => {
+                        // No store-backed 1.0.4 yet: drop the session and ask the
+                        // application to reboot.
+                        mac.reset(false);
+                        handler.reboot();
+                    }
+                    mac::DeviceEvent::ResetMac => {
+                        mac.reset(true);
+                    }
+                    _ => {
+                        warn!("nb_device: ignoring certification device event");
+                    }
+                }
+                (State::Idle(Idle), Ok(Response::RxComplete))
+            }
             // Any other type of update indicates we are done receiving.
             // Change to Idle
             r => (State::Idle(Idle), Ok(r.into())),
@@ -499,8 +574,11 @@ impl WaitingForRx {
         rng: &mut RNG,
         retransmit_buf: &mut RadioBuffer<N>,
     ) -> (State, Result<Response, super::Error<R>>) {
-        let (tx, rx_windows) = match mac.certification_setup_send::<RNG, N>(rng, buf) {
-            Ok((tx, rx_windows, _)) => (tx, rx_windows),
+        let (tx, rx_windows, fcnt_up) = match mac.certification_setup_send::<RNG, N>(rng, buf) {
+            Ok(v) => v,
+            Err(mac::Error::SessionExpired) => {
+                return (State::Idle(Idle), Ok(Response::SessionExpired));
+            }
             Err(e) => return (State::WaitingForRx(self), Err(e.into())),
         };
         // Retain the answer so it can be retransmitted per NbTrans (the radio
@@ -510,11 +588,11 @@ impl WaitingForRx {
         let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
         match radio.handle_event(event) {
             Ok(radio::Response::Txing) => (
-                State::SendingData(SendingData { frame: self.frame, rx_windows }),
-                Ok(Response::UplinkSending(mac.get_fcnt_up().unwrap())),
+                State::SendingData(SendingData { frame: self.frame, rx_windows, fcnt_up }),
+                Ok(Response::UplinkSending(fcnt_up)),
             ),
             Ok(radio::Response::TxDone(ms)) => {
-                data_rxwindow1_timeout::<R, N>(self.frame, rx_windows, mac, radio, ms)
+                data_rxwindow1_timeout::<R, N>(self.frame, rx_windows, fcnt_up, mac, radio, ms)
             }
             _ => (State::WaitingForRx(self), Err(Error::UnexpectedRadioResponse.into())),
         }
@@ -527,7 +605,7 @@ enum RetransmitTimeoutAction {
     /// Report the missing ACK.
     NoAck,
     /// Transmit the next copy.
-    Retransmit(Frame),
+    Retransmit(Frame, u32),
 }
 
 #[derive(Copy, Clone)]
@@ -547,18 +625,18 @@ impl WaitingForRetransmitTimeout {
         match event {
             Event::TimeoutFired => match self.action {
                 RetransmitTimeoutAction::NoAck => (State::Idle(Idle), Ok(Response::NoAck)),
-                RetransmitTimeoutAction::Retransmit(frame) => {
+                RetransmitTimeoutAction::Retransmit(frame, fcnt_up) => {
                     // Re-select the channel; the frame itself is unchanged.
                     let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng);
                     let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
                     match radio.handle_event(event) {
                         Ok(radio::Response::Txing) => (
-                            State::SendingData(SendingData { frame, rx_windows }),
-                            Ok(Response::UplinkSending(mac.get_fcnt_up().unwrap())),
+                            State::SendingData(SendingData { frame, rx_windows, fcnt_up }),
+                            Ok(Response::UplinkSending(fcnt_up)),
                         ),
-                        Ok(radio::Response::TxDone(ms)) => {
-                            data_rxwindow1_timeout::<R, N>(frame, rx_windows, mac, radio, ms)
-                        }
+                        Ok(radio::Response::TxDone(ms)) => data_rxwindow1_timeout::<R, N>(
+                            frame, rx_windows, fcnt_up, mac, radio, ms,
+                        ),
                         _ => (State::Idle(Idle), Err(Error::UnexpectedRadioResponse.into())),
                     }
                 }
@@ -594,6 +672,7 @@ impl Rx {
 fn data_rxwindow1_timeout<R: radio::PhyRxTx + Timings, const N: usize>(
     frame: Frame,
     rx_windows: RxWindows,
+    fcnt_up: u32,
     mac: &mut Mac,
     radio: &mut R,
     timestamp_ms: u32,
@@ -601,7 +680,12 @@ fn data_rxwindow1_timeout<R: radio::PhyRxTx + Timings, const N: usize>(
     let delay = mac.get_rx_delay(&frame, &Window::_1);
     let t1 = (delay as i32 + timestamp_ms as i32 + radio.get_rx_window_offset_ms()) as u32;
     (
-        State::WaitingForRxWindow(WaitingForRxWindow { frame, rx_windows, window: Rx::_1(t1) }),
+        State::WaitingForRxWindow(WaitingForRxWindow {
+            frame,
+            rx_windows,
+            window: Rx::_1(t1),
+            fcnt_up,
+        }),
         Ok(Response::TimeoutRequest(t1)),
     )
 }

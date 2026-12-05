@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## Unreleased
 
+- Add basic definitions for FSK and LR-FHSS modulations to support LoRaWAN 1.0.2
 - Move to Rust edition 2024 (requires Rust 1.85+)
 - Add overflow-safe `delay_in_symbols_ceil` and expose `symbol_duration_us`
 - Rename defmt feature to defmt-03

@@ -51,6 +51,8 @@ use crate::mod_params::*;
 use crate::mod_traits::IrqState;
 use crate::{InterfaceVariant, RadioKind};
 use lora_modulation::BaseBandModulationParams;
+#[cfg(feature = "lorawan-radio")]
+use lorawan_device::async_device::radio::ModulationSupport;
 pub use radio_kind_params::{PaSelection, SetDioAsRfSwitchParams};
 
 // Internal frequency of the radio
@@ -1175,12 +1177,7 @@ where
         Ok(irq_flags)
     }
 
-    fn interpret_irq_flags(
-        &mut self,
-        irq_flags: u32,
-        radio_mode: RadioMode,
-        cad_activity_detected: Option<&mut bool>,
-    ) -> Result<Option<IrqState>, RadioError> {
+    fn interpret_irq_flags(&mut self, irq_flags: u32, radio_mode: RadioMode) -> Result<Option<IrqState>, RadioError> {
         debug!(
             "process_irq: irq_flags = 0x{:08x} in radio mode {}",
             irq_flags, radio_mode
@@ -1221,10 +1218,11 @@ where
             }
             RadioMode::ChannelActivityDetection => {
                 if IrqMask::CadDone.is_set(irq_flags) {
-                    if let Some(detected) = cad_activity_detected {
-                        *detected = IrqMask::CadDetected.is_set(irq_flags);
-                    }
-                    return Ok(Some(IrqState::Done));
+                    return Ok(Some(if IrqMask::CadDetected.is_set(irq_flags) {
+                        IrqState::CadDetected
+                    } else {
+                        IrqState::Done
+                    }));
                 }
             }
             RadioMode::Sleep | RadioMode::Standby | RadioMode::Listen => {
@@ -1932,6 +1930,10 @@ where
     // set_min_rx_symbols.
     const DEFAULT_MIN_RX_SYMBOLS: u16 = 13;
 
+    // TODO: chip also supports GFSK and LR-FHSS.
+    #[cfg(feature = "lorawan-radio")]
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
+
     // Retention sleep preserves the radio configuration (validated on the
     // bench: modulation, packet params, sync word, RF-switch table and PA
     // config all survive), EXCEPT the DIO3 TCXO-supply arming, which
@@ -2498,13 +2500,9 @@ where
         self.intf.iv.await_irq().await
     }
 
-    async fn get_irq_state(
-        &mut self,
-        radio_mode: RadioMode,
-        cad_activity_detected: Option<&mut bool>,
-    ) -> Result<Option<IrqState>, RadioError> {
+    async fn get_irq_state(&mut self, radio_mode: RadioMode) -> Result<Option<IrqState>, RadioError> {
         let irq_flags = self.get_irq_flags().await?;
-        self.interpret_irq_flags(irq_flags, radio_mode, cad_activity_detected)
+        self.interpret_irq_flags(irq_flags, radio_mode)
     }
 
     async fn clear_irq_status(&mut self) -> Result<(), RadioError> {
@@ -2514,7 +2512,6 @@ where
     async fn process_irq_event(
         &mut self,
         radio_mode: RadioMode,
-        cad_activity_detected: Option<&mut bool>,
         clear_interrupts: bool,
     ) -> Result<Option<IrqState>, RadioError> {
         let irq_flags = self.get_irq_flags().await?;
@@ -2529,7 +2526,7 @@ where
             self.clear_irq_flags(irq_flags).await?;
         }
 
-        self.interpret_irq_flags(irq_flags, radio_mode, cad_activity_detected)
+        self.interpret_irq_flags(irq_flags, radio_mode)
     }
 }
 

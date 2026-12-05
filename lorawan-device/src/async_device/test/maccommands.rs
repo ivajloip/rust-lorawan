@@ -1,90 +1,35 @@
+use super::net::{ExchangeAction, Net, Pkt};
 use super::util;
-use crate::async_device::SendResponse;
-use crate::radio::RfConfig;
-use crate::test_util::{Uplink, get_crypto};
 
-use lorawan::creator::{DataFrame, Payload};
 use lorawan::maccommands::parse_uplink_mac_commands;
-use lorawan::parser::DataFrameType;
 use lorawan::types::ChannelMask;
-
-use std::sync::Arc;
-use tokio::sync::Mutex;
-
-fn build_frm_payload(buf: &mut [u8], payload_in_hex: &str, fcnt: u32) -> usize {
-    let cmds = hex::decode(payload_in_hex).unwrap();
-    let frame = DataFrame {
-        frame_type: DataFrameType::UnconfirmedDown,
-        dev_addr: crate::test_util::get_dev_addr(),
-        ack: true,
-        fcnt,
-        payload: Payload::MacCommands(&cmds),
-        ..Default::default()
-    };
-    let finished = frame.build_into(buf, &get_crypto(), Some(&get_crypto())).unwrap();
-    finished.len()
-}
 
 #[tokio::test]
 #[cfg(feature = "region-eu868")]
 async fn linkadrreq_dynamic() {
-    let (radio, timer, mut device) =
+    let (radio, timer, device) =
         util::session_with_region(crate::region::EU868::new_eu868().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let mut net = Net::new(radio, timer, device).await;
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    // NewChannelReq - add new channel to slot 3
+    // LinkADRReq - channelmask in bank = 1, mask = 0b111 (effectively disabling new channel)
+    let r = net
+        .exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac("0703886684500350070001")))
+        .await;
+    r.expect_downlink_received();
 
-    fn add_disabled_channel(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        // NewChannelReq - add new channel to slot 3
-        // LinkADRReq - channelmask in bank = 1, mask = 0b111 (effectively disabling new channel)
-        build_frm_payload(buf, "0703886684500350070001", 2)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(add_disabled_channel).await;
-
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let session = net.device().mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 2);
     assert_eq!(data, [7, 3, 3, 7]);
 
     // Trigger second uplink which calls "disable_all_channels" LinkADRReq and
     // our MAC layer effectively does it... This is wrong.
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    // LinkADRReq - disable ALL channels in bank 0
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac("0350000001"))).await;
+    r.expect_downlink_received();
 
-    fn disable_all_channels(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        // LinkADRReq - disable ALL channels in bank 0
-        build_frm_payload(buf, "0350000001", 3)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(disable_all_channels).await;
-
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let session = net.device().mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 1);
     assert_eq!(data, [3, 6]);
@@ -93,39 +38,21 @@ async fn linkadrreq_dynamic() {
 #[tokio::test]
 #[cfg(feature = "region-us915")]
 async fn linkadrreq_fixed_125khz_extra_mask() {
-    let (radio, timer, mut device) =
-        util::session_with_region(crate::region::US915::default().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let (radio, timer, device) = util::session_with_region(crate::region::US915::default().into());
+    let mut net = Net::new(radio, timer, device).await;
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    // LinkADRReq, SF8BW500, MAX, 0100, 71
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac("0340010071"))).await;
+    r.expect_downlink_received();
 
-    fn single_500_channel(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        // LinkADRReq, SF8BW500, MAX, 0100, 71
-        build_frm_payload(buf, "0340010071", 2)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(single_500_channel).await;
-
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let mac = &net.device().mac;
+    let session = mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 1);
     assert_eq!(data, [3, 7]);
     // Make sure that extra mask is properly applied to bank 8
     assert_eq!(
-        device.mac.region.channel_mask_get(),
+        mac.region.channel_mask_get(),
         ChannelMask::<9>::new(&[0, 0, 0, 0, 0, 0, 0, 0, 1]).unwrap()
     );
 }
@@ -133,64 +60,23 @@ async fn linkadrreq_fixed_125khz_extra_mask() {
 #[tokio::test]
 #[cfg(feature = "region-us915")]
 async fn linkaddreq_fixed_channel_mask_validation() {
-    let (radio, timer, mut device) =
-        util::session_with_region(crate::region::US915::default().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let (radio, timer, device) = util::session_with_region(crate::region::US915::default().into());
+    let mut net = Net::new(radio, timer, device).await;
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    // LinkADRReq, SF8BW500, MAX, 0000, 61: enable 125 kHz, disable 500 kHz
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac("0340000061"))).await;
+    r.expect_downlink_received();
 
-    fn enable_125_disable_500(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        // LinkADRReq, SF8BW500, MAX, 0000, 61
-        build_frm_payload(buf, "0340000061", 2)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(enable_125_disable_500).await;
-
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let session = net.device().mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 1);
     assert_eq!(data, [3, 6]);
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 4, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    // LinkADRReq, SF8BW500, MAX, 0100, 71: disable 125 kHz, switch to 500 kHz
+    let r = net.exchange(&[1, 2, 3], 4, false, ExchangeAction::rx1(Pkt::mac("0340010071"))).await;
+    r.expect_downlink_received();
 
-    fn disable_125_switch_to_500(
-        _uplink: Option<Uplink>,
-        _config: RfConfig,
-        buf: &mut [u8],
-    ) -> usize {
-        // LinkADRReq, SF8BW500, MAX, 0100, 71
-        build_frm_payload(buf, "0340010071", 3)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(disable_125_switch_to_500).await;
-
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let session = net.device().mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 1);
     assert_eq!(data, [3, 7]);
@@ -200,136 +86,65 @@ async fn linkaddreq_fixed_channel_mask_validation() {
 #[cfg(feature = "region-us915")]
 async fn linkaddreq_fixed_invalid_125khz() {
     // 2.5.8.b.ii.1.2. Invalid Command Processing
-    let (radio, timer, mut device) =
-        util::session_with_region(crate::region::US915::default().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let (radio, timer, device) = util::session_with_region(crate::region::US915::default().into());
+    let mut net = Net::new(radio, timer, device).await;
 
     // step 1
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 1, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    let r = net
+        .exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("03000000710300ff0001")))
+        .await;
+    r.expect_downlink_received();
 
-    fn step1(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_frm_payload(buf, "03000000710300ff0001", 1)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(step1).await;
-
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let mac = &net.device().mac;
+    let session = mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 2);
     assert_eq!(data, [3, 7, 3, 7]);
-
     assert_eq!(
-        device.mac.region.channel_mask_get(),
+        mac.region.channel_mask_get(),
         ChannelMask::<9>::new(&[0xff, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()
     );
 
     // step 2
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 2, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    let r = net.exchange(&[1, 2, 3], 2, false, ExchangeAction::rx1(Pkt::mac("0340000061"))).await;
+    r.expect_downlink_received();
 
-    fn step2(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_frm_payload(buf, "0340000061", 2)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(step2).await;
-
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let mac = &net.device().mac;
+    let session = mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 1);
     assert_eq!(data, [3, 6]);
-
     assert_eq!(
-        device.mac.region.channel_mask_get(),
+        mac.region.channel_mask_get(),
         ChannelMask::<9>::new(&[0xff, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()
     );
 
     // step 3
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac("0340010071"))).await;
+    r.expect_downlink_received();
 
-    fn step3(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_frm_payload(buf, "0340010071", 3)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(step3).await;
-
-    let (mut device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let mac = &net.device().mac;
+    let session = mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 1);
     assert_eq!(data, [3, 7]);
-
     assert_eq!(
-        device.mac.region.channel_mask_get(),
+        mac.region.channel_mask_get(),
         ChannelMask::<9>::new(&[0, 0, 0, 0, 0, 0, 0, 0, 1]).unwrap()
     );
 
     // step 4
     // Invalid LinkADRReq enables one 125kHz channel with allowed 125kHz datarate
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 4, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    let r = net.exchange(&[1, 2, 3], 4, false, ExchangeAction::rx1(Pkt::mac("0300000101"))).await;
+    r.expect_downlink_received();
 
-    fn step4(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        build_frm_payload(buf, "0300000101", 4)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(step4).await;
-
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let mac = &net.device().mac;
+    let session = mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 1);
     assert_eq!(data, [3, 6]);
-
     assert_eq!(
-        device.mac.region.channel_mask_get(),
+        mac.region.channel_mask_get(),
         ChannelMask::<9>::new(&[0, 0, 0, 0, 0, 0, 0, 0, 1]).unwrap()
     );
 }
@@ -337,217 +152,268 @@ async fn linkaddreq_fixed_invalid_125khz() {
 #[tokio::test]
 #[cfg(feature = "region-eu868")]
 async fn linkadrreq_dynamic_invalid() {
-    let (radio, timer, mut device) =
+    let (radio, timer, device) =
         util::session_with_region(crate::region::EU868::new_eu868().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let mut net = Net::new(radio, timer, device).await;
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (device, response)
-    });
+    // LinkADRReq, SF8BW125, 4, 0100, 00
+    // LinkADRReq, SF9BW125, 1, 0000, 61
+    // LinkADRReq, SF7BW125, 0, 0000, 01
+    let r = net
+        .exchange(
+            &[1, 2, 3],
+            3,
+            false,
+            ExchangeAction::rx1(Pkt::mac("034401000003310000610350000001")),
+        )
+        .await;
+    r.expect_downlink_received();
 
-    fn addreq_chain(_uplink: Option<Uplink>, _config: RfConfig, buf: &mut [u8]) -> usize {
-        // LinkADRReq, SF8BW125, 4, 0100, 00
-        // LinkADRReq, SF9BW125, 1, 0000, 61
-        // LinkADRReq, SF7BW125, 0, 0000, 01
-        build_frm_payload(buf, "034401000003310000610350000001", 2)
-    }
-
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(addreq_chain).await;
-
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    let session = device.mac.get_session().unwrap();
+    let session = net.device().mac.get_session().unwrap();
     let data = session.uplink.mac_commands();
     assert_eq!(parse_uplink_mac_commands(data).count(), 3);
     assert_eq!(data, [3, 6, 3, 6, 3, 6]);
 }
 
-fn newchannelreq_invalid_eu868(
-    _uplink: Option<Uplink>,
-    _config: RfConfig,
-    buf: &mut [u8],
-) -> usize {
+/// NewChannelReq for the first 3 channels: in EU868 those are join
+/// channels and read-only
+fn newchannelreq_invalid_eu868() -> Pkt {
     // NewChannelReqPayload([0, 24, 79, 132, 80])
     // NewChannelReqPayload([1, 24, 79, 132, 80])
     // NewChannelReqPayload([2, 24, 79, 132, 80])
-    // EU868 - first 3 channels are join channels and readonly
-    build_frm_payload(buf, "0700184f84500701184f84500702184f8450", 2)
-}
-
-fn newchannelreq_invalid_eu868_dr(
-    _uplink: Option<Uplink>,
-    _config: RfConfig,
-    buf: &mut [u8],
-) -> usize {
-    // NewChannelReq with invalid DataRateRange
-    build_frm_payload(buf, "0703287684cd", 2)
+    Pkt::mac("0700184f84500701184f84500702184f8450")
 }
 
 #[tokio::test]
 #[cfg(feature = "region-eu868")]
 async fn newchannelreq_eu868_readonly() {
-    let (radio, timer, mut async_device) =
+    let (radio, timer, device) =
         util::session_with_region(crate::region::EU868::new_eu868().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let mut net = Net::new(radio, timer, device).await;
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = async_device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (async_device, response)
-    });
+    let r = net
+        .exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(newchannelreq_invalid_eu868()))
+        .await;
+    r.expect_downlink_received();
 
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(newchannelreq_invalid_eu868).await;
-
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        assert_eq!(parse_uplink_mac_commands(data).count(), 3);
-        // For all 3 channels freq and dr are nacked (0b11)
-        assert_eq!(data, [7, 0, 7, 0, 7, 0]);
-    } else {
-        panic!("Session not joined?");
-    }
+    let session = net.device().mac.get_session().expect("Session not joined?");
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 3);
+    // For all 3 channels freq and dr are nacked (0b11)
+    assert_eq!(data, [7, 0, 7, 0, 7, 0]);
 }
 
 #[tokio::test]
 #[cfg(feature = "region-eu868")]
 async fn newchannelreq_eu868_invalid_dr() {
-    let (radio, timer, mut async_device) =
+    let (radio, timer, device) =
         util::session_with_region(crate::region::EU868::new_eu868().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let mut net = Net::new(radio, timer, device).await;
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = async_device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (async_device, response)
-    });
+    // NewChannelReq with invalid DataRateRange
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac("0703287684cd"))).await;
+    r.expect_downlink_received();
 
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(newchannelreq_invalid_eu868_dr).await;
-
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        assert_eq!(parse_uplink_mac_commands(data).count(), 1);
-        // Frequency is acked (bit 0), dr is invalid (bit 1)
-        assert_eq!(data, [7, 0b01]);
-    } else {
-        panic!("Session not joined?");
-    }
+    let session = net.device().mac.get_session().expect("Session not joined?");
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 1);
+    // Frequency is acked (bit 0), dr is invalid (bit 1)
+    assert_eq!(data, [7, 0b01]);
 }
 
 #[tokio::test]
 #[cfg(feature = "region-us915")]
 async fn newchannelreq_fixed_region_ignore() {
-    let (radio, timer, mut async_device) =
-        util::session_with_region(crate::region::US915::default().into());
-    let send_await_complete = Arc::new(Mutex::new(false));
+    let (radio, timer, device) = util::session_with_region(crate::region::US915::default().into());
+    let mut net = Net::new(radio, timer, device).await;
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = async_device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (async_device, response)
-    });
+    let r = net
+        .exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(newchannelreq_invalid_eu868()))
+        .await;
+    r.expect_downlink_received();
 
-    timer.fire_most_recent().await;
-    radio.handle_rxtx(newchannelreq_invalid_eu868).await;
-
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(_)) => {}
-        _ => panic!(),
-    }
-
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        // Fixed channel region ignores NewChannelReq commands
-        assert_eq!(parse_uplink_mac_commands(data).count(), 0);
-    } else {
-        panic!("Session not joined?");
-    }
+    let session = net.device().mac.get_session().expect("Session not joined?");
+    let data = session.uplink.mac_commands();
+    // Fixed channel region ignores NewChannelReq commands
+    assert_eq!(parse_uplink_mac_commands(data).count(), 0);
 }
 
 #[tokio::test]
 #[cfg(all(feature = "region-us915", feature = "experimental"))]
 // TODO: Finalize RXParamSetupReq/RXTimingSetupReq
 async fn maccommands_in_frmpayload() {
-    fn frmpayload_maccommands(
-        _uplink: Option<Uplink>,
-        _config: RfConfig,
-        rx_buffer: &mut [u8],
-    ) -> usize {
-        // FRMPayload contains:
-        // - DevStatusReq(..)
-        // - RXParamSetupReq(RXParamSetupReqPayload([2, 210, 173, 132])) - freq: 869525000
-        // - RXTimingSetupReq(RXTimingSetupReqPayload([1]))
-        // - LinkADRReq(LinkADRReqPayload([80, 0, 0, 97]))
-        let frame = DataFrame {
-            frame_type: DataFrameType::UnconfirmedDown,
-            dev_addr: crate::test_util::get_dev_addr(),
-            fcnt: 5,
-            payload: Payload::MacCommands(&[6, 5, 2, 0xd2, 0xad, 0x84, 8, 1, 3, 0x50, 0, 0, 0x61]),
-            ..Default::default()
-        };
-        let finished = frame.build_into(rx_buffer, &get_crypto(), Some(&get_crypto())).unwrap();
-        finished.len()
-    }
+    let (radio, timer, device) = util::setup_with_session();
+    let mut net = Net::new(radio, timer, device).await;
 
-    let (radio, timer, mut async_device) = util::setup_with_session();
-    let send_await_complete = Arc::new(Mutex::new(false));
+    // FRMPayload contains:
+    // - DevStatusReq(..)
+    // - RXParamSetupReq(RXParamSetupReqPayload([2, 210, 173, 132])) - freq: 869525000
+    // - RXTimingSetupReq(RXTimingSetupReqPayload([1]))
+    // - LinkADRReq(LinkADRReqPayload([80, 0, 0, 97]))
+    let r = net
+        .exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::mac("060502d2ad8408010350000061")))
+        .await;
+    r.expect_downlink_received();
 
-    let complete = send_await_complete.clone();
-    let task = tokio::spawn(async move {
-        let response = async_device.send(&[1, 2, 3], 3, false).await;
-        let mut complete = complete.lock().await;
-        *complete = true;
-        (async_device, response)
-    });
+    let mac = &net.device().mac;
+    let session = mac.get_session().expect("Session not joined?");
+    let data = session.uplink.mac_commands();
+    assert_eq!(parse_uplink_mac_commands(data).count(), 4);
+    // LinkADRReq sends freq = 869525000, but this is invalid in US915
+    assert_eq!(mac.configuration.rx2_frequency, None);
+    // TODO: Implement RxParamSetup and RxTimingSetup...
+    // assert_eq!(data, [5, 7]);
+}
 
-    // Handle reception in RX1
-    timer.fire_most_recent().await;
+#[tokio::test]
+#[cfg(feature = "region-as923-1")]
+/// The network adds a channel, moves the device to a data rate only that
+/// channel supports, then removes the channel. The device must still be able
+/// to send its next uplink.
+async fn uplink_after_only_channel_for_datarate_is_removed() {
+    use crate::radio::ModulationSupport;
+    use crate::region::{Configuration, Region};
+    use lorawan::types::DR;
 
-    radio.handle_rxtx(frmpayload_maccommands).await;
+    // With FSK support the device certifies the AS923 DR0..DR7 set, so
+    // DR6 (LoRa) is usable on a channel the network adds.
+    let (radio, timer, device) = util::session_with_region_and_support(
+        Configuration::new(Region::AS923_1),
+        ModulationSupport { fsk: true, lr_fhss: false },
+    );
+    let mut net = Net::new(radio, timer, device).await;
 
-    let (device, response) = task.await.unwrap();
-    match response {
-        Ok(SendResponse::DownlinkReceived(5)) => {}
-        _ => panic!(),
-    }
+    // NewChannelReq: add channel 2 (923.6 MHz) with DR0..=DR6. The AS923
+    // default channels stop at DR5.
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("070220ee8c60"))).await;
+    r.expect_downlink_received();
 
-    if let Some(session) = device.mac.get_session() {
-        let data = session.uplink.mac_commands();
-        assert_eq!(parse_uplink_mac_commands(data).count(), 4);
-        // LinkADRReq sends freq = 869525000, but this is invalid in US915
-        assert_eq!(device.mac.configuration.rx2_frequency, None);
-        // TODO: Implement RxParamSetup and RxTimingSetup...
-        // assert_eq!(data, [5, 7]);
-    } else {
-        panic!("Session not joined?");
-    }
+    // LinkADRReq(DR6, TXPower 0, ChMask 0007, ChMaskCntl 0, NbTrans 1)
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("0360070001"))).await;
+    r.expect_downlink_received();
+    assert_eq!(net.device().mac.configuration.data_rate, DR::_6);
+
+    // NewChannelReq: remove channel 2 (frequency 0).
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("070200000060"))).await;
+    r.expect_downlink_received();
+    assert_eq!(net.device().mac.configuration.data_rate, DR::_5);
+
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
+    r.expect_rx_complete();
+    assert_eq!(r.uplinks().len(), 1);
+}
+
+#[tokio::test]
+#[cfg(feature = "region-as923-1")]
+/// The network leaves a single channel enabled, then removes it. With no
+/// channel left the device must go back to its default channels and still be
+/// able to send its next uplink.
+async fn uplink_after_only_enabled_channel_is_removed() {
+    use crate::radio::ModulationSupport;
+    use crate::region::{Configuration, Region};
+    use lorawan::types::DR;
+
+    // With FSK support the device certifies the AS923 DR0..DR7 set, so
+    // DR6 (LoRa) is usable on a channel the network adds.
+    let (radio, timer, device) = util::session_with_region_and_support(
+        Configuration::new(Region::AS923_1),
+        ModulationSupport { fsk: true, lr_fhss: false },
+    );
+    let mut net = Net::new(radio, timer, device).await;
+
+    // NewChannelReq: add channel 2 (923.6 MHz) with DR0..=DR6.
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("070220ee8c60"))).await;
+    r.expect_downlink_received();
+
+    // LinkADRReq(DR6, TXPower 0, ChMask 0004 = channel 2 only, ChMaskCntl 0, NbTrans 1)
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("0360040001"))).await;
+    r.expect_downlink_received();
+    assert_eq!(net.device().mac.configuration.data_rate, DR::_6);
+
+    // NewChannelReq: remove channel 2 (frequency 0).
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("070200000060"))).await;
+    r.expect_downlink_received();
+    assert_eq!(net.device().mac.configuration.data_rate, DR::_5);
+
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::none()).await;
+    r.expect_rx_complete();
+    let frequency = r.uplink(0).tx_config().rf.frequency;
+    assert!(
+        matches!(frequency, 923_200_000 | 923_400_000),
+        "expected a default channel, got {frequency} Hz"
+    );
+}
+
+#[tokio::test]
+async fn add_uplink_without_session_fails() {
+    let (radio, timer, device) = util::setup();
+    let mut net = Net::new(radio, timer, device).await;
+
+    let result =
+        net.device().mac.add_uplink(lorawan::maccommandcreator::LinkCheckReqCreator::new());
+
+    assert!(matches!(result, Err(crate::mac::Error::NotJoined)), "got {result:?}");
+}
+
+#[tokio::test]
+#[cfg(feature = "region-eu868")]
+/// The application requests the network time. A `DeviceTimeReq` is queued and
+/// sent in the next uplink's FOpts; the network answers with a `DeviceTimeAns`,
+/// and the application retrieves the provided GPS time.
+async fn devicetimereq_app_triggered() {
+    let (radio, timer, device) =
+        util::session_with_region(crate::region::EU868::new_eu868().into());
+    let mut net = Net::new(radio, timer, device).await;
+
+    // The application asks the network for its GPS time.
+    net.device().request_device_time().unwrap();
+
+    // The next uplink carries the DeviceTimeReq in FOpts; the network answers
+    // with a DeviceTimeAns (CID 0x0D + 4 LE seconds + 1/256 s fraction).
+    // Seconds 0x01020304, fraction 0x80.
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("0D0403020180"))).await;
+    r.expect_downlink_received();
+
+    // The uplink carried the DeviceTimeReq command.
+    let mut uplink = r.uplink(0).clone();
+    assert_eq!(util::decrypt_uplink(&mut uplink).fhdr().f_opts(), [0x0D]);
+
+    // The application retrieves the GPS time provided by the network.
+    assert_eq!(
+        net.device().take_device_time(),
+        Some(crate::mac::DeviceTime { seconds: 0x01020304, fraction: 0x80 })
+    );
+    // The value is consumed by the read.
+    assert_eq!(net.device().take_device_time(), None);
+}
+
+#[tokio::test]
+#[cfg(feature = "region-eu868")]
+/// The application requests a link check. A `LinkCheckReq` is queued and sent
+/// in the next uplink's FOpts; the network answers with a `LinkCheckAns`, and
+/// the application retrieves the reported link margin and gateway count.
+async fn linkcheckreq_app_triggered() {
+    let (radio, timer, device) =
+        util::session_with_region(crate::region::EU868::new_eu868().into());
+    let mut net = Net::new(radio, timer, device).await;
+
+    // The application asks the network to check the link.
+    net.device().request_link_check().unwrap();
+
+    // The next uplink carries the LinkCheckReq in FOpts; the network answers
+    // with a LinkCheckAns (CID 0x02 + margin + gateway count).
+    let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx1(Pkt::mac("020703"))).await;
+    r.expect_downlink_received();
+
+    // The uplink carried the LinkCheckReq command.
+    let mut uplink = r.uplink(0).clone();
+    assert_eq!(util::decrypt_uplink(&mut uplink).fhdr().f_opts(), [0x02]);
+
+    // The application retrieves the link check answer provided by the network.
+    assert_eq!(
+        net.device().take_link_check_answer(),
+        Some(crate::mac::LinkCheckAnswer { margin: 7, gateway_count: 3 })
+    );
+    // The value is consumed by the read.
+    assert_eq!(net.device().take_link_check_answer(), None);
 }

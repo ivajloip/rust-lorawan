@@ -3,9 +3,10 @@ use super::{
     otaa::{DevNonce, NetworkCredentials},
     uplink,
 };
+use crate::radio::ModulationSupport;
 use crate::radio::RadioBuffer;
 use crate::region::constants::{ADR_ACK_DELAY, ADR_ACK_LIMIT, MAX_FCNT_GAP};
-use crate::{AppSKey, Downlink, NwkSKey, region};
+use crate::{AppSKey, DeviceHandler, Downlink, NwkSKey, region};
 use core::num::NonZeroU8;
 use heapless::Vec;
 use lorawan::creator::{DataFrame, Payload};
@@ -14,19 +15,36 @@ use lorawan::maccommandcreator::{
     RXParamSetupAnsCreator, RXTimingSetupAnsCreator,
 };
 use lorawan::maccommands::DownlinkMacCommand;
-use lorawan::maccommands::{MacCommands, parse_downlink_mac_commands};
+use lorawan::maccommands::{
+    MacCommands, SerializableMacCommand, parse_downlink_mac_commands, parse_uplink_mac_commands,
+};
 use lorawan::parser::{
     DataFrameType, DecryptedDataPayload, DecryptedJoinAcceptPayload, DevAddr, EncryptedDataPayload,
     FrmPayload,
 };
 use lorawan::{
     default_crypto::DefaultCrypto,
-    packet_length::phy::{MHDR_LEN, MIC_LEN},
+    packet_length::phy::{
+        MHDR_LEN, MIC_LEN,
+        mac::{
+            FPORT_LEN,
+            fhdr::{FHDR_MIN_LEN, FOPTS_MAX_LEN},
+        },
+    },
     types::DR,
 };
 
 #[cfg(feature = "certification")]
 use super::DeviceEvent;
+
+/// The application payload part of an uplink frame.
+enum AppPayload<'a> {
+    /// Application data on the given port.
+    Data { f_port: NonZeroU8, data: &'a [u8] },
+    /// The application requested FPort 0: no application data, the queued
+    /// MAC commands are sent as the FRMPayload.
+    FPort0,
+}
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
@@ -54,6 +72,16 @@ pub struct Session {
     #[cfg(feature = "certification")]
     /// Applicative downlink frame counter
     pub rx_app_cnt: u16,
+    /// Whether the last prepared uplink dropped non-empty application data.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) app_payload_dropped: bool,
+    /// GPS time provided in the last `DeviceTimeAns` downlink MAC command.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    device_time: Option<super::DeviceTime>,
+    /// Link check answer provided in the last `LinkCheckAns` downlink MAC
+    /// command.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    link_check_answer: Option<super::LinkCheckAnswer>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +127,9 @@ impl Session {
             override_confirmed: None,
             #[cfg(feature = "certification")]
             rx_app_cnt: 0,
+            app_payload_dropped: false,
+            device_time: None,
+            link_check_answer: None,
         }
     }
 
@@ -123,6 +154,11 @@ impl Session {
         self.fcnt_down
     }
 
+    /// The FCntUp counter is full: no further uplink can be prepared.
+    fn fcnt_up_exhausted(&self) -> bool {
+        self.fcnt_up == 0xFFFF_FFFF
+    }
+
     pub fn get_session_keys(&self) -> Option<SessionKeys> {
         Some(SessionKeys { nwkskey: self.nwkskey, appskey: self.appskey, devaddr: self.devaddr })
     }
@@ -136,11 +172,15 @@ impl Session {
         configuration: &mut super::Configuration,
         #[cfg(feature = "certification")] certification: &mut super::certification::Certification,
         #[cfg(feature = "multicast")] multicast: &mut super::multicast::Multicast,
+        #[cfg(any(feature = "certification", feature = "multicast"))]
+        scheduler: &mut super::scheduler::Scheduler,
         rx: &mut RadioBuffer<N>,
         dl: &mut Vec<Downlink, D>,
         max_payload_len: u8,
         snr: i8,
         ignore_mac: bool,
+        handler: &impl DeviceHandler,
+        support: ModulationSupport,
     ) -> Response {
         let bytes = rx.as_mut_for_read();
         if let Ok(encrypted_data) = EncryptedDataPayload::parse(bytes) {
@@ -152,8 +192,17 @@ impl Session {
                 let payload_len = encrypted_data.as_bytes().len();
                 if payload_len > max_payload_len as usize + MHDR_LEN + MIC_LEN {
                     info!("Dropping oversized payload.");
-                    return self.rx2_complete(configuration, region);
+                    return self.rx2_complete(configuration, region, support);
                 }
+            }
+
+            // MAC commands may not be in both FOpts and the FPort 0 FRMPayload.
+            // Drop these invalid frames without any processing.
+            if !encrypted_data.fhdr().f_opts().is_empty() && encrypted_data.f_port() == Some(0) {
+                debug!(
+                    "Dropping frame with MAC commands in both FOpts and the FPort 0 FRMPayload."
+                );
+                return Response::NoUpdate;
             }
 
             // If ignore_mac is false, we're dealing with Class A downlink and
@@ -209,6 +258,8 @@ impl Session {
                         region,
                         parse_downlink_mac_commands(decrypted.fhdr().f_opts()),
                         snr,
+                        handler,
+                        support,
                     );
                     if let FrmPayload::MacCommands(mac_cmds) = decrypted.frm_payload() {
                         self.handle_downlink_macs(
@@ -216,21 +267,26 @@ impl Session {
                             region,
                             parse_downlink_mac_commands(mac_cmds),
                             snr,
+                            handler,
+                            support,
                         );
                     }
                 }
 
                 if confirmed {
-                    self.uplink.set_downlink_confirmation();
+                    // A downlink received in an RXC listen must be acknowledged
+                    // right away; the others wait for the next uplink.
+                    self.uplink.set_downlink_confirmation(ignore_mac);
                 }
 
-                return if self.fcnt_up == 0xFFFF_FFFF {
-                    // if the FCnt is used up, the session has expired
+                return if self.fcnt_up_exhausted() && self.retransmissions == 0 {
+                    // The FCntUp counter is full and there's nothing pending,
+                    // just expire the session.
                     Response::SessionExpired
                 } else {
-                    // we can always increment fcnt_up when we receive a downlink;
-                    // the accepted downlink also ends any retransmission cycle
-                    self.fcnt_up += 1;
+                    // An accepted downlink ends any retransmission cycle; the
+                    // in-flight uplink's FCntUp was already consumed when the
+                    // frame was prepared, so it is not consumed again here.
                     self.retransmissions = 0;
                     if let (Some(fport), FrmPayload::Data(data)) =
                         (decrypted.f_port(), decrypted.frm_payload())
@@ -238,18 +294,40 @@ impl Session {
                         #[cfg(feature = "certification")]
                         if certification.fport(fport) {
                             use crate::mac::certification::Response::*;
-                            match certification.handle_message(data, self.rx_app_cnt) {
-                                AdrBitChange(adr) => {
-                                    configuration.adr_enabled = adr;
-                                }
+                            // The answer goes out as a regular uplink and carries
+                            // the MAC answers queued above in FOpts, so only
+                            // what the current DR leaves after the FHDR, FOpts
+                            // and FPort is available for it.
+                            let max_frm_payload_len = (region.get_max_payload_length(
+                                configuration.data_rate,
+                                false,
+                                false,
+                            ) as usize)
+                                .saturating_sub(
+                                    FHDR_MIN_LEN + self.uplink.mac_commands().len() + FPORT_LEN,
+                                );
+                            match certification.handle_message(
+                                data,
+                                self.rx_app_cnt,
+                                max_frm_payload_len,
+                                handler.firmware_version(),
+                                scheduler,
+                            ) {
+                                AdrBitChange(adr) => configuration.set_adr(adr),
                                 DutJoinReq => {
                                     return Response::DeviceHandler(DeviceEvent::ResetMac);
                                 }
                                 DutResetReq => {
                                     return Response::DeviceHandler(DeviceEvent::ResetDevice);
                                 }
+                                DutFPort224DisableReq => {
+                                    return Response::DeviceHandler(DeviceEvent::DisableFPort224);
+                                }
                                 LinkCheckReq => {
                                     return Response::LinkCheckReq;
+                                }
+                                DeviceTimeReq => {
+                                    return Response::DeviceTimeReq;
                                 }
                                 TxFramesCtrlReq(ftype) => {
                                     // None is a no-op, allowing network to trigger uplinks
@@ -262,13 +340,15 @@ impl Session {
                                         DeviceEvent::TxPeriodicityChange { periodicity },
                                     );
                                 }
-                                UplinkPrepared => return Response::UplinkPrepared,
+                                CertificationAnswerSent => {
+                                    return Response::UplinkStaged;
+                                }
                                 NoUpdate => return Response::NoUpdate,
                             }
                         }
                         #[cfg(feature = "multicast")]
                         if multicast.is_remote_setup_port(fport) {
-                            return multicast.handle_setup_message(data).into();
+                            return multicast.handle_setup_message(data, scheduler).into();
                         }
 
                         // heapless Vec from slice fails only if slice is too large.
@@ -288,14 +368,11 @@ impl Session {
         &mut self,
         configuration: &mut super::Configuration,
         region: &mut region::Configuration,
+        support: ModulationSupport,
     ) -> Response {
-        // With NbTrans > 1, a missed downlink does not consume the FCntUp: the
-        // same frame is retransmitted (same FCntUp) until NbTrans is reached
-        // or a downlink is accepted. A used-up FCntUp can never be
-        // retransmitted, so the session expires.
-        let retransmit = self.retransmissions > 0
-            && self.fcnt_up != 0xFFFF_FFFF
-            && self.retransmissions < configuration.nb_trans;
+        // Retransmissions reuse the prepared frame, so no FCntUp check here;
+        // the session expires when the next uplink cannot be prepared.
+        let retransmit = self.retransmissions > 0 && self.retransmissions < configuration.nb_trans;
 
         if retransmit {
             self.retransmissions += 1;
@@ -308,30 +385,30 @@ impl Session {
         }
 
         self.retransmissions = 0;
-        if self.fcnt_up == 0xFFFF_FFFF {
-            // if the FCnt is used up, the session has expired
-            return Response::SessionExpired;
-        }
-        self.fcnt_up += 1;
-
         // ADRACKCnt counts uplink frames, not transmissions: it advances
-        // once per new FCntUp.
+        // once per completed frame.
         if configuration.adr_enabled {
             self.adr_ack_cnt = self.adr_ack_cnt.saturating_add(1);
             // After ADR_ACK_LIMIT + N*ADR_ACK_DELAY uplinks without a downlink,
-            // step down the data rate to try to regain connectivity.
+            // raise TX power and then step down the data rate to try to regain
+            // connectivity.
             if self.adr_ack_cnt >= (ADR_ACK_LIMIT + ADR_ACK_DELAY) as u32 {
                 let past_limit = self.adr_ack_cnt - ADR_ACK_LIMIT as u32;
                 if past_limit.is_multiple_of(ADR_ACK_DELAY as u32) {
-                    match next_lower_datarate(region, configuration.data_rate) {
-                        Some(dr) => configuration.data_rate = dr,
-                        // At the default data rate, the backoff step re-enables
-                        // the region's default channels and resets NbTrans to 1
-                        // so a device left in a silent network stops
-                        // retransmitting every frame.
-                        None => {
-                            region.enable_default_channels();
-                            configuration.nb_trans = 1;
+                    if past_limit == ADR_ACK_DELAY as u32 {
+                        // First backoff step: raise TX power to the maximum.
+                        configuration.tx_power = region.check_tx_power(0).flatten();
+                    } else {
+                        match next_lower_datarate(support, region, configuration.data_rate) {
+                            Some(dr) => configuration.data_rate = dr,
+                            // At the default data rate, the backoff step re-enables
+                            // the region's default channels and resets NbTrans to 1
+                            // so a device left in a silent network stops
+                            // retransmitting every frame.
+                            None => {
+                                region.enable_default_channels();
+                                configuration.nb_trans = 1;
+                            }
                         }
                     }
                 }
@@ -350,10 +427,65 @@ impl Session {
         data: &SendData<'_>,
         tx_buffer: &mut RadioBuffer<N>,
         configuration: &super::Configuration,
-        region: &region::Configuration,
-    ) -> FcntUp {
+        max_mac_payload_len: u8,
+    ) -> Result<FcntUp, super::Error> {
+        let app_payload = match NonZeroU8::new(data.fport) {
+            Some(f_port) => AppPayload::Data { f_port, data: data.data },
+            None if data.data.is_empty() => AppPayload::FPort0,
+            None => {
+                // TODO: Return a proper Error instead of panicking.
+                panic!("Error assembling packet! Data payload with fport 0 not allowed");
+            }
+        };
+        self.prepare_buffer_inner(
+            app_payload,
+            data.confirmed,
+            true,
+            tx_buffer,
+            configuration,
+            max_mac_payload_len,
+        )
+    }
+
+    /// FPort 0 carries MAC commands in the FRMPayload; an empty command list
+    /// omits FPort and FRMPayload altogether.
+    fn mac_commands_payload(cmds: &[u8]) -> Payload<'_> {
+        if cmds.is_empty() {
+            Payload::None
+        } else {
+            Payload::MacCommands(cmds)
+        }
+    }
+
+    /// Assemble a data uplink frame and write it to `tx_buffer`.
+    ///
+    /// `app_payload` carries the FPort and application data.
+    /// `handle_override` applies the certification confirmed-frame override to
+    /// the frame type.
+    ///
+    /// The frame consumes the next FCntUp when it is prepared: retransmissions
+    /// reuse the buffer (and the FCntUp) without preparing again, and a
+    /// downlink accepted mid-cycle can neither skip a counter value nor
+    /// consume it twice.
+    fn prepare_buffer_inner<const N: usize>(
+        &mut self,
+        app_payload: AppPayload<'_>,
+        confirmed: bool,
+        #[cfg_attr(not(feature = "certification"), allow(unused_variables))] handle_override: bool,
+        tx_buffer: &mut RadioBuffer<N>,
+        configuration: &super::Configuration,
+        max_mac_payload_len: u8,
+    ) -> Result<FcntUp, super::Error> {
+        // The FCntUp counter is full, no further uplink can be prepared.
+        if self.fcnt_up_exhausted() {
+            return Err(super::Error::SessionExpired);
+        }
         tx_buffer.clear();
+        // The FCntUp is consumed when the frame is prepared: retransmissions
+        // reuse the prepared frame, and a downlink accepted mid-cycle neither
+        // skips a value nor consumes it twice.
         let fcnt = self.fcnt_up;
+        self.fcnt_up = self.fcnt_up.saturating_add(1);
         let mut buf = [0u8; 256];
 
         let ack = self.uplink.confirms_downlink();
@@ -363,28 +495,39 @@ impl Session {
 
         let adr = configuration.adr_enabled;
         // ADRACKReq asks the network for a downlink so ADR can keep working.
-        // It is not set when already at the lowest usable data rate.
-        let adr_ack_req = adr
-            && self.adr_ack_cnt >= ADR_ACK_LIMIT as u32
-            && next_lower_datarate(region, configuration.data_rate).is_some();
+        // It stays set until a downlink is received, including at the lowest
+        // data rate.
+        let adr_ack_req = adr && self.adr_ack_cnt >= ADR_ACK_LIMIT as u32;
 
-        self.confirmed = data.confirmed;
+        self.confirmed = confirmed;
         #[cfg(feature = "certification")]
-        if let Some(v) = self.override_confirmed {
+        if handle_override && let Some(v) = self.override_confirmed {
             self.confirmed = v;
         }
 
-        // FPort 0 sends the queued MAC commands as the FRMPayload (encrypted
-        // with the NwkSKey) with FOpts left empty; the spec forbids
-        // application data on port 0. Any other port piggybacks the queued
-        // commands in FOpts.
-        let (f_opts, payload) = match NonZeroU8::new(data.fport) {
-            Some(f_port) => (self.uplink.mac_commands(), Payload::Data { f_port, data: data.data }),
-            None => {
-                if !data.data.is_empty() {
-                    panic!("Error assembling packet! Data payload with fport 0 not allowed");
-                }
-                (&[][..], Payload::MacCommands(self.uplink.mac_commands()))
+        // MAC answers take priority over application data. If they fit in
+        // FOpts, keep the application payload. Otherwise send them in FPort 0
+        // and truncate only at the current data rate's maximum payload.
+        let max_frm_payload =
+            max_mac_payload_len.saturating_sub(FHDR_MIN_LEN as u8 + FPORT_LEN as u8) as usize;
+        let mac_commands = self.uplink.mac_commands();
+        let mac_commands_len = mac_commands_prefix_len(mac_commands, max_frm_payload);
+        self.app_payload_dropped = false;
+        let (f_opts, payload) = match app_payload {
+            // Keep the application payload only when the queued MAC answers
+            // fit in FOpts and within the current data rate's payload limit.
+            AppPayload::Data { f_port, data }
+                if mac_commands.len() <= FOPTS_MAX_LEN.min(max_frm_payload) =>
+            {
+                (mac_commands, Payload::Data { f_port, data })
+            }
+            AppPayload::Data { data, .. } => {
+                self.app_payload_dropped = !data.is_empty();
+                (&[][..], Self::mac_commands_payload(&mac_commands[..mac_commands_len]))
+            }
+            // FPort 0: the queued MAC commands are sent as the FRMPayload.
+            AppPayload::FPort0 => {
+                (&[][..], Self::mac_commands_payload(&mac_commands[..mac_commands_len]))
             }
         };
         let frame = DataFrame {
@@ -409,10 +552,32 @@ impl Session {
                 tx_buffer.clear();
                 tx_buffer.extend_from_slice(packet).unwrap();
             }
+            // TODO: Return a proper Error instead of panicking.
             Err(e) => panic!("Error assembling packet! {:?} ", e),
         }
         self.uplink.clear_mac_commands(true);
-        fcnt
+        Ok(fcnt)
+    }
+
+    /// The GPS time received in the last `DeviceTimeAns` downlink MAC command,
+    /// if any.
+    /// Clears the stored value.
+    pub(crate) fn take_device_time(&mut self) -> Option<super::DeviceTime> {
+        self.device_time.take()
+    }
+
+    /// The link check answer received in the last `LinkCheckAns` downlink MAC
+    /// command, if any.
+    /// Clears the stored value.
+    pub(crate) fn take_link_check_answer(&mut self) -> Option<super::LinkCheckAnswer> {
+        self.link_check_answer.take()
+    }
+
+    /// Whether the last prepared uplink dropped non-empty application data.
+    pub(crate) fn take_payload_dropped(&mut self) -> bool {
+        let dropped = self.app_payload_dropped;
+        self.app_payload_dropped = false;
+        dropped
     }
 
     fn handle_downlink_macs(
@@ -421,9 +586,12 @@ impl Session {
         region: &mut region::Configuration,
         cmds: MacCommands<'_, DownlinkMacCommand<'_>>,
         snr: i8,
+        handler: &impl DeviceHandler,
+        support: ModulationSupport,
     ) {
         use DownlinkMacCommand::*;
         let mut channel_mask = region.channel_mask_get();
+        let mut channel_mask_valid = true;
         // The iterator is fused after the first malformed command, so this
         // processes the leading well-formed prefix of the stream.
         let mut cmd_iter = cmds.filter_map(Result::ok).peekable();
@@ -431,11 +599,8 @@ impl Session {
         while let Some(cmd) = cmd_iter.next() {
             match cmd {
                 DevStatusReq(..) => {
-                    // TODO: Battery information should come from device/application
-                    // Battery: (255 - unable to measure, 1..254 - battery level, 0 - external power source)
-                    // For now we just return dummy value of "255"
                     let mut cmd = DevStatusAnsCreator::new();
-                    let _ = cmd.set_battery(255).set_margin(snr);
+                    let _ = cmd.set_battery(handler.battery_level()).set_margin(snr);
                     self.uplink.add_mac_command(cmd);
                 }
                 DlChannelReq(payload) => {
@@ -463,12 +628,16 @@ impl Session {
                     // commands.
                     num_adrreq += 1;
 
-                    // TODO: Validate that input is not RFU
-                    let _ = region.channel_mask_update(
-                        &mut channel_mask,
-                        payload.redundancy().channel_mask_control(),
-                        payload.channel_mask(),
-                    );
+                    if region
+                        .channel_mask_update(
+                            &mut channel_mask,
+                            payload.redundancy().channel_mask_control(),
+                            payload.channel_mask(),
+                        )
+                        .is_none()
+                    {
+                        channel_mask_valid = false;
+                    }
 
                     // Check whether LinkADRReq commands continue...
                     if let Some(LinkADRReq(..)) = cmd_iter.peek() {
@@ -479,15 +648,10 @@ impl Session {
                     // validate channel_mask.
 
                     // Handle DataRate
+                    let certified = region.certified_datarates(support, false);
                     let dr = match payload.data_rate() {
                         DR::_15 => Some(configuration.data_rate),
-                        n => {
-                            if region.get_datarate(n as u8).is_some() {
-                                Some(n)
-                            } else {
-                                None
-                            }
-                        }
+                        n => (certified & (1u16 << n as u8) != 0).then_some(n),
                     };
                     // Handle TxPower
                     let pw = match payload.tx_power() {
@@ -499,8 +663,16 @@ impl Session {
                     // transmissions as-is.
                     let nb_trans = payload.redundancy().number_of_transmissions().max(1);
 
-                    let cm_ack = region.channel_mask_validate(&channel_mask, dr);
-                    if cm_ack && let (Some(dr), Some(pw)) = (dr, pw) {
+                    let cm_ack = channel_mask_valid
+                        && region.channel_mask_validate_for_link_adr(&channel_mask, dr);
+                    // The data rate is accepted only if it is defined and at
+                    // least one enabled channel supports it.
+                    let dr_ack = dr.is_some()
+                        && (!cm_ack || region.channel_mask_validate(&channel_mask, dr));
+                    if cm_ack
+                        && dr_ack
+                        && let (Some(dr), Some(pw)) = (dr, pw)
+                    {
                         configuration.data_rate = dr;
                         configuration.tx_power = pw;
                         configuration.nb_trans = nb_trans;
@@ -510,19 +682,25 @@ impl Session {
                     for _ in 0..num_adrreq {
                         let mut cmd = LinkADRAnsCreator::new();
                         cmd.set_channel_mask_ack(cm_ack)
-                            .set_data_rate_ack(dr.is_some())
+                            .set_data_rate_ack(dr_ack)
                             .set_tx_power_ack(pw.is_some());
                         self.uplink.add_mac_command(cmd);
                     }
                     num_adrreq = 0;
+                    channel_mask_valid = true;
+                    channel_mask = region.channel_mask_get();
                 }
-                LinkCheckAns(..) => {
-                    /* TODO: Payload contents are not consumed/handled
-                     * by MAC layer, instead these might be useful to
-                     * application layer.
-                     * Therefore keep this as a placeholder until a proper
-                     * device <-> mac integration has been implemented.
-                     */
+                LinkCheckAns(payload) => {
+                    self.link_check_answer = Some(super::LinkCheckAnswer {
+                        margin: payload.margin(),
+                        gateway_count: payload.gateway_count(),
+                    });
+                }
+                DeviceTimeAns(payload) => {
+                    self.device_time = Some(super::DeviceTime {
+                        seconds: payload.seconds(),
+                        fraction: payload.fraction(),
+                    });
                 }
                 NewChannelReq(payload) => {
                     if region.has_fixed_channel_plan() {
@@ -533,6 +711,7 @@ impl Session {
                         payload.channel_index(),
                         payload.frequency().value(),
                         payload.data_rate_range().ok(),
+                        support,
                     );
 
                     let mut cmd = NewChannelAnsCreator::new();
@@ -548,11 +727,9 @@ impl Session {
                     let rx2_dr = match dl.rx2_data_rate() {
                         DR::_15 => Some(configuration.rx2_data_rate),
                         n => {
-                            if region.get_datarate(n as u8).is_some() {
-                                Some(Some(n))
-                            } else {
-                                None
-                            }
+                            let ok =
+                                region.certified_datarates(support, true) & (1u16 << n as u8) != 0;
+                            ok.then_some(n).map(Some)
                         }
                     };
                     if freq_ack && let (Some(rx2_dr), Some(rx1_dr_offset)) = (rx2_dr, rx1_dr_offset)
@@ -581,17 +758,53 @@ impl Session {
                 _ => (),
             }
         }
+
+        // A NewChannelReq should not remove the only channel supporting the
+        // current data rate, but stay usable if it does.
+        let mut datarate =
+            region.highest_supported_datarate(&region.channel_mask_get(), configuration.data_rate);
+        if datarate.is_none() {
+            // No enabled channel supports any data rate up to the current
+            // one: bring the default channels back.
+            region.enable_default_channels();
+            datarate = region
+                .highest_supported_datarate(&region.channel_mask_get(), configuration.data_rate);
+        }
+        if let Some(datarate) = datarate {
+            configuration.data_rate = datarate;
+        }
     }
 }
 
+/// Length of the longest prefix of complete MAC commands that fits in `max_len`.
+fn mac_commands_prefix_len(data: &[u8], max_len: usize) -> usize {
+    let mut len = 0;
+    for command in parse_uplink_mac_commands(data) {
+        let Ok(command) = command else {
+            break;
+        };
+        let command_len = 1 + command.payload_bytes().len();
+        if len + command_len > max_len {
+            break;
+        }
+        len += command_len;
+    }
+    len
+}
+
 /// Next lower region-supported data rate, if any.
-fn next_lower_datarate(region: &region::Configuration, current: DR) -> Option<DR> {
+fn next_lower_datarate(
+    support: ModulationSupport,
+    region: &region::Configuration,
+    current: DR,
+) -> Option<DR> {
+    let certified = region.certified_datarates(support, false);
     let current = current as u8;
     if current == 0 {
         return None;
     }
     for candidate in (0..current).rev() {
-        if region.get_datarate(candidate).is_some() {
+        if certified & (1u16 << candidate) != 0 {
             return Some(DR::from(candidate));
         }
     }
@@ -633,39 +846,69 @@ fn next_fcnt_down(last: Option<u32>, wire: u16) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::next_fcnt_down;
+    use super::next_lower_datarate;
     use super::{Response, SendData, Session};
+    use crate::SetDatarateError;
     use crate::mac::Mac;
+    use crate::radio::ModulationSupport;
     use crate::radio::{RadioBuffer, RfConfig};
     use crate::region;
     use crate::{AppSKey, Downlink, NwkSKey};
     use core::num::NonZeroU8;
-    use lora_modulation::BaseBandModulationParams;
     use lorawan::creator::{DataFrame, Payload};
     use lorawan::default_crypto::DefaultCrypto;
     use lorawan::maccommandcreator::LinkADRAnsCreator;
     use lorawan::parser::{
         DataFrameType, DecryptedDataPayload, DevAddr, EncryptedDataPayload, FrmPayload,
     };
-    use lorawan::types::DR;
+    use lorawan::types::{ChannelMask, DR};
     use rand_core::RngCore;
 
     fn uplink_fctrl(session: &mut Session, mac: &Mac) -> lorawan::parser::FCtrl {
         let mut tx: RadioBuffer<256> = RadioBuffer::new();
-        session.prepare_buffer::<256>(
-            &SendData { data: &[], fport: 1, confirmed: false },
-            &mut tx,
-            &mac.configuration,
-            &mac.region,
-        );
+        let max_mac_payload_len =
+            mac.region.get_max_payload_length(mac.configuration.data_rate, false, false);
+        session
+            .prepare_buffer::<256>(
+                &SendData { data: &[], fport: 1, confirmed: false },
+                &mut tx,
+                &mac.configuration,
+                max_mac_payload_len,
+            )
+            .unwrap();
         EncryptedDataPayload::parse(tx.as_mut_for_read()).unwrap().fhdr().fctrl()
     }
 
     fn eu868_mac() -> Mac {
-        Mac::new(region::Configuration::new(region::Region::EU868), 14, 0)
+        Mac::new(region::Configuration::new(region::Region::EU868), 14, 0, ModulationSupport::LORA)
     }
 
     fn session() -> Session {
         Session::new(NwkSKey::from([2; 16]), AppSKey::from([1; 16]), DevAddr::from_value(1))
+    }
+
+    #[test]
+    #[cfg(feature = "region-as923-1")]
+    fn as923_join_uses_dr2() {
+        let mut mac = Mac::new(
+            region::Configuration::new(region::Region::AS923_1),
+            14,
+            0,
+            ModulationSupport::LORA,
+        );
+        let mut buf = RadioBuffer::<256>::new();
+        let credentials = crate::mac::NetworkCredentials::new(
+            crate::AppEui::from([0u8; 8]),
+            crate::DevEui::from([0u8; 8]),
+            crate::AppKey::from(crate::test_util::get_key()),
+        );
+
+        let (tx_config, _, _) =
+            mac.join_otaa(&mut rand::rngs::OsRng, credentials, &mut buf).unwrap();
+
+        let bb = tx_config.rf.modulation.lora().unwrap();
+        assert_eq!(bb.sf, lora_modulation::SpreadingFactor::_10);
+        assert_eq!(bb.bw, lora_modulation::Bandwidth::_125KHz);
     }
 
     /// Feed an encrypted downlink with the given FOpts (and a data payload on
@@ -688,26 +931,353 @@ mod tests {
         rx.extend_from_slice(packet).unwrap();
 
         let dr = mac.region.get_datarate(5).unwrap();
-        let rf_config = RfConfig {
-            frequency: 868_100_000,
-            bb: BaseBandModulationParams::new(
-                dr.spreading_factor,
-                dr.bandwidth,
-                mac.region.get_coding_rate(),
-            ),
-            max_payload_len: 255,
-        };
+        let rf_config =
+            RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
         let mut dl: heapless::Vec<Downlink, 1> = heapless::Vec::new();
-        mac.handle_rx::<256, 1>(&mut rx, &mut dl, 10, &rf_config)
+        mac.handle_rx::<256, 1>(&mut rx, &mut dl, 10, &rf_config, &())
+    }
+
+    /// Feed an encrypted downlink with an application payload on `fport` into
+    /// a Mac with the standard test session, returning the Mac's response.
+    #[cfg(feature = "certification")]
+    fn handle_downlink_on_port(mac: &mut Mac, fport: u8, data: &[u8], fcnt: u32) -> Response {
+        handle_downlink_on_port_with_fopts(mac, &[], fport, data, fcnt, false)
+    }
+
+    /// As [`handle_downlink_on_port`], with MAC commands in the FHDR FOpts
+    /// and an optional confirmed frame.
+    fn handle_downlink_on_port_with_fopts(
+        mac: &mut Mac,
+        f_opts: &[u8],
+        fport: u8,
+        data: &[u8],
+        fcnt: u32,
+        confirmed: bool,
+    ) -> Response {
+        let mut rx: RadioBuffer<256> = RadioBuffer::new();
+        let mut buf = [0u8; 256];
+        let nwk_crypto = DefaultCrypto::new(NwkSKey::from([2; 16]).inner());
+        let app_crypto = DefaultCrypto::new(AppSKey::from([1; 16]).inner());
+        let frame = DataFrame {
+            frame_type: if confirmed {
+                DataFrameType::ConfirmedDown
+            } else {
+                DataFrameType::UnconfirmedDown
+            },
+            dev_addr: DevAddr::from_value(1),
+            fcnt,
+            f_opts,
+            payload: Payload::Data { f_port: NonZeroU8::new(fport).unwrap(), data },
+            ..Default::default()
+        };
+        let packet = frame.build_into(&mut buf, &nwk_crypto, Some(&app_crypto)).unwrap();
+        rx.extend_from_slice(packet).unwrap();
+
+        let dr = mac.region.get_datarate(5).unwrap();
+        let rf_config =
+            RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
+        let mut dl: heapless::Vec<Downlink, 1> = heapless::Vec::new();
+        mac.handle_rx::<256, 1>(&mut rx, &mut dl, 10, &rf_config, &())
+    }
+
+    #[cfg(feature = "certification")]
+    #[test]
+    fn mac_reset_restores_network_parameters() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        mac.configuration.data_rate = DR::_5;
+        mac.configuration.tx_power = Some(5);
+        mac.configuration.nb_trans = 7;
+        mac.configuration.rx1_dr_offset = 3;
+        mac.configuration.rx2_data_rate = Some(DR::_3);
+        mac.configuration.rx2_frequency = Some(869_525_000);
+        mac.configuration.adr_enabled = false;
+        mac.configuration.rx1_delay = 7_000;
+        mac.region
+            .channel_mask_set(ChannelMask::<9>::new(&[0xff, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap());
+
+        mac.reset(true);
+
+        assert_eq!(mac.configuration.data_rate, mac.region.get_default_datarate());
+        assert_eq!(mac.configuration.tx_power, None);
+        assert_eq!(mac.configuration.nb_trans, 1);
+        assert_eq!(mac.configuration.rx1_dr_offset, 0);
+        assert_eq!(mac.configuration.rx2_data_rate, None);
+        assert_eq!(mac.configuration.rx2_frequency, None);
+        assert!(mac.configuration.adr_enabled);
+        assert_eq!(mac.configuration.rx1_delay, region::constants::RECEIVE_DELAY1);
+        assert_eq!(mac.region.channel_mask_get(), Default::default());
+    }
+
+    #[cfg(feature = "certification")]
+    #[test]
+    fn mac_reset_keeps_application_datarate() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        mac.configuration.set_adr(false);
+        mac.set_datarate(DR::_3).unwrap();
+
+        mac.reset(true);
+
+        assert!(!mac.configuration.adr_enabled);
+        assert_eq!(mac.configuration.data_rate, DR::_3);
+    }
+
+    #[cfg(feature = "certification")]
+    #[test]
+    fn certification_clips_oversized_echo_payload() {
+        use lorawan::packet_length::phy::{MHDR_LEN, MIC_LEN};
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+
+        for (fcnt, dr, data_len) in [(0, DR::_0, 51usize), (1, DR::_3, 115usize)] {
+            mac.configuration.data_rate = dr;
+            let mut payload: heapless::Vec<u8, 256> = heapless::Vec::new();
+            payload.push(0x08).unwrap();
+            for _ in 0..data_len {
+                payload.push(0x01).unwrap();
+            }
+            let response = handle_downlink_on_port(&mut mac, 224, &payload, fcnt);
+            assert!(
+                matches!(response, Response::UplinkStaged),
+                "oversized EchoPayloadAns must be clipped"
+            );
+
+            let max_mac = mac.region.get_max_payload_length(dr, false, false) as usize;
+            let mut tx: RadioBuffer<256> = RadioBuffer::new();
+            mac.certification_setup_send::<_, 256>(&mut SeqRng(0), &mut tx).unwrap();
+            assert_eq!(tx.as_mut_for_read().len(), MHDR_LEN + max_mac + MIC_LEN);
+        }
+    }
+
+    #[cfg(feature = "certification")]
+    #[test]
+    fn dut_fport224_disable_closes_the_port_for_good() {
+        use crate::mac::DeviceEvent;
+        use crate::nvm::PersistentIdentity;
+        for with_identity in [true, false] {
+            let mut mac = eu868_mac();
+            if with_identity {
+                mac.set_identity(PersistentIdentity::default());
+            }
+            mac.set_session(session());
+            assert!(mac.certification_enabled());
+
+            // Closing the port counts as a DutResetReq; the session itself is untouched.
+            let response = handle_downlink_on_port(&mut mac, 224, &[0x7E], 0);
+            assert!(matches!(response, Response::DeviceHandler(DeviceEvent::ResetDevice)));
+            assert!(!mac.certification_enabled());
+            assert!(mac.get_session().is_some());
+            if with_identity {
+                assert!(mac.identity().unwrap().fport224_disabled);
+            }
+
+            // FPort 224 is ordinary application data now: an echo request gets no
+            // answer and is delivered as a downlink.
+            let response = handle_downlink_on_port(&mut mac, 224, &[0x08, 1, 2, 3], 1);
+            assert!(matches!(response, Response::DownlinkReceived(1)));
+        }
+    }
+
+    /// An answer that exactly fills the FRMPayload room of the current DR
+    /// still goes out, and the queued MAC answers it carries in FOpts count
+    /// against that room.
+    #[cfg(feature = "certification")]
+    #[test]
+    fn certification_echo_answer_fits_with_fopts() {
+        use lorawan::packet_length::phy::{MHDR_LEN, MIC_LEN};
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        mac.configuration.data_rate = DR::_0;
+        let max_phy = MHDR_LEN + 59 + MIC_LEN;
+
+        // 50 echoed bytes: answer is 51 bytes, exactly N for DR0 with no FOpts
+        let mut payload: heapless::Vec<u8, 256> = heapless::Vec::new();
+        payload.push(0x08).unwrap();
+        for _ in 0..50 {
+            payload.push(0x01).unwrap();
+        }
+        let response = handle_downlink_on_port(&mut mac, 224, &payload, 0);
+        assert!(matches!(response, Response::UplinkStaged));
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        mac.certification_setup_send::<_, 256>(&mut SeqRng(0), &mut tx).unwrap();
+        assert_eq!(tx.as_mut_for_read().len(), max_phy);
+
+        // Same echo with a DevStatusReq in the downlink's FOpts: the 3-byte
+        // DevStatusAns rides along in the answer's FOpts, so the echo is
+        // clipped to keep the frame within the DR0 payload limit.
+        let response =
+            handle_downlink_on_port_with_fopts(&mut mac, &[0x06], 224, &payload, 1, false);
+        assert!(
+            matches!(response, Response::UplinkStaged),
+            "echo answer must be clipped to leave room for FOpts"
+        );
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        mac.certification_setup_send::<_, 256>(&mut SeqRng(0), &mut tx).unwrap();
+        assert_eq!(tx.as_mut_for_read().len(), max_phy);
+    }
+
+    /// A generic confirmed downlink is acknowledged by the next uplink:
+    /// the confirmation is consumed and the ACK bit is set.
+    #[test]
+    fn confirmed_downlink_is_acked_in_next_uplink() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+
+        let response = handle_downlink_on_port_with_fopts(&mut mac, &[], 1, &[0x01], 0, true);
+        assert!(matches!(response, Response::DownlinkReceived(0)));
+
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        mac.send::<_, 256>(
+            &mut SeqRng(0),
+            &mut tx,
+            &SendData { data: &[], fport: 1, confirmed: false },
+        )
+        .unwrap();
+        let fctrl = EncryptedDataPayload::parse(tx.as_mut_for_read()).unwrap().fhdr().fctrl();
+        assert!(fctrl.ack(), "the next uplink must carry the ACK bit");
+        assert!(!mac.get_session().unwrap().uplink.confirms_downlink());
+    }
+
+    /// A confirmed FPort 224 command that requires an answer is acknowledged
+    /// in the answer itself: the answer frame carries the ACK bit, and no
+    /// pending ACK is left for the radio layer to stage as a separate
+    /// uplink.
+    #[cfg(all(feature = "certification", feature = "class-c"))]
+    #[test]
+    fn certification_answer_to_confirmed_downlink_carries_ack_bit() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+
+        let response = handle_downlink_on_port_with_fopts(
+            &mut mac,
+            &[],
+            224,
+            &[0x08, 0x01, 0x02, 0x03],
+            0,
+            true,
+        );
+        assert!(matches!(response, Response::UplinkStaged));
+
+        // The downlink confirmation is pending until the answer is prepared.
+        assert!(mac.get_session().unwrap().uplink.confirms_downlink());
+
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        mac.certification_setup_send::<_, 256>(&mut SeqRng(0), &mut tx).unwrap();
+
+        // Preparing the answer consumes the confirmation: the ACK bit is set
+        // on the answer frame, and no pending ACK is left behind.
+        assert!(!mac.get_session().unwrap().uplink.confirms_downlink());
+        let fctrl = EncryptedDataPayload::parse(tx.as_mut_for_read()).unwrap().fhdr().fctrl();
+        assert!(fctrl.ack(), "the answer must carry the ACK bit");
+    }
+
+    /// A pending answer follows the TxFramesCtrlReq frame type override.
+    #[cfg(feature = "certification")]
+    #[test]
+    fn pending_certification_answer_follows_frame_type_override() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        let nwk_crypto = DefaultCrypto::new(NwkSKey::from([2; 16]).inner());
+        let app_crypto = DefaultCrypto::new(AppSKey::from([1; 16]).inner());
+
+        // Confirmed frame type, then a command that requires an answer.
+        let response = handle_downlink_on_port(&mut mac, 224, &[0x07, 0x02], 0);
+        assert!(matches!(response, Response::DownlinkReceived(0)));
+        let response = handle_downlink_on_port(&mut mac, 224, &[0x7F], 1);
+        assert!(matches!(response, Response::UplinkStaged));
+
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        mac.send::<_, 256>(
+            &mut SeqRng(0),
+            &mut tx,
+            &SendData { data: &[0xAA], fport: 5, confirmed: false },
+        )
+        .unwrap();
+        let decrypted = DecryptedDataPayload::decrypt_in_place(
+            tx.as_mut_for_read(),
+            Some(&nwk_crypto),
+            Some(&app_crypto),
+            0,
+        )
+        .unwrap();
+        assert_eq!(decrypted.f_port(), Some(224), "the answer replaces the requested data");
+        assert_eq!(
+            decrypted.frame_type(),
+            DataFrameType::ConfirmedUp,
+            "the answer follows the frame type override"
+        );
+    }
+
+    /// A FPort 224 command's answer is sent on the next uplink, replacing the requested data,
+    /// consuming the next FCntUp, and reported as dropped.
+    #[cfg(feature = "certification")]
+    #[test]
+    fn pending_certification_answer_is_sent_on_the_next_uplink() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        let nwk_crypto = DefaultCrypto::new(NwkSKey::from([2; 16]).inner());
+        let app_crypto = DefaultCrypto::new(AppSKey::from([1; 16]).inner());
+
+        // A DutVersionsReq on FPort 224 prepares the answer.
+        let response = handle_downlink_on_port(&mut mac, 224, &[0x7F], 0);
+        assert!(matches!(response, Response::UplinkStaged));
+
+        // The next uplink transmits the answer; the replacement is reported.
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        mac.send::<_, 256>(
+            &mut SeqRng(0),
+            &mut tx,
+            &SendData { data: &[0xAA], fport: 5, confirmed: false },
+        )
+        .unwrap();
+        let decrypted = DecryptedDataPayload::decrypt_in_place(
+            tx.as_mut_for_read(),
+            Some(&nwk_crypto),
+            Some(&app_crypto),
+            0,
+        )
+        .unwrap();
+        assert_eq!(decrypted.f_port(), Some(224), "the answer replaces the requested data");
+        assert_eq!(decrypted.fhdr().fcnt(), 0, "the answer consumes the next FCntUp");
+        assert!(mac.take_payload_dropped(), "the requested data is dropped");
+        assert_eq!(
+            mac.get_session().unwrap().retransmissions,
+            1,
+            "the answer participates in NbTrans retransmission"
+        );
+
+        // The following uplink carries the requested data as usual.
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        mac.send::<_, 256>(
+            &mut SeqRng(0),
+            &mut tx,
+            &SendData { data: &[0xAA], fport: 5, confirmed: false },
+        )
+        .unwrap();
+        let decrypted = DecryptedDataPayload::decrypt_in_place(
+            tx.as_mut_for_read(),
+            Some(&nwk_crypto),
+            Some(&app_crypto),
+            1,
+        )
+        .unwrap();
+        assert_eq!(decrypted.f_port(), Some(5));
+        assert_eq!(decrypted.fhdr().fcnt(), 1);
+        assert!(!mac.take_payload_dropped());
     }
 
     #[test]
     fn link_adr_req_sets_nb_trans() {
         let mut mac = eu868_mac();
         mac.set_session(session());
-        // LinkADRReq: DR 5, TxPower 0, CMControl 5 (per-bank) with bank 0
-        // enabled, NbTrans 2 (=> 2 transmissions)
-        let f_opts = [0x03, 0x50, 0x01, 0x00, 0x52];
+        let f_opts = [
+            0x03, // CID: LinkADRReq
+            0x50, // DataRate/TXPower: DR5, TXPower 0
+            0x07, // ChMask LSB: enable channels 0..=2
+            0x00, // ChMask MSB
+            0x02, // Redundancy: ChMaskCntl 0, NbTrans 2
+        ];
 
         let response = handle_downlink_with_fopts(&mut mac, &f_opts);
         assert!(matches!(response, Response::DownlinkReceived(0)));
@@ -719,8 +1289,13 @@ mod tests {
         let mut mac = eu868_mac();
         mac.set_session(session());
         mac.configuration.nb_trans = 3;
-        // Same command as above but with NbTrans 0: use the default of 1
-        let f_opts = [0x03, 0x50, 0x01, 0x00, 0x50];
+        let f_opts = [
+            0x03, // CID: LinkADRReq
+            0x50, // DataRate/TXPower: DR5, TXPower 0
+            0x07, // ChMask LSB: enable channels 0..=2
+            0x00, // ChMask MSB
+            0x00, // Redundancy: ChMaskCntl 0, NbTrans 0 (default of 1)
+        ];
 
         let response = handle_downlink_with_fopts(&mut mac, &f_opts);
         assert!(matches!(response, Response::DownlinkReceived(0)));
@@ -755,13 +1330,47 @@ mod tests {
         let mut session = session();
         session.adr_ack_cnt = (super::ADR_ACK_LIMIT + super::ADR_ACK_DELAY - 1) as u32;
 
-        session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        // First backoff step only raises TX power.
+        session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        assert_eq!(mac.configuration.data_rate, DR::_5);
+
+        // Next backoff step lowers the data rate.
+        for _ in 0..super::ADR_ACK_DELAY {
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        }
         assert_eq!(mac.configuration.data_rate, DR::_4);
 
+        // Each further ADR_ACK_DELAY lowers the data rate again.
         for _ in 0..super::ADR_ACK_DELAY {
-            session.rx2_complete(&mut mac.configuration, &mut mac.region);
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         }
         assert_eq!(mac.configuration.data_rate, DR::_3);
+    }
+
+    #[test]
+    fn adr_backoff_raises_tx_power_before_lowering_data_rate() {
+        let mut mac = eu868_mac();
+        mac.configuration.data_rate = DR::_5;
+        mac.configuration.tx_power = mac.region.check_tx_power(1).flatten();
+
+        let mut session = session();
+        session.adr_ack_cnt = (super::ADR_ACK_LIMIT + super::ADR_ACK_DELAY - 1) as u32;
+
+        // The first ADR_ACK_DELAY after the limit only raises TX power.
+        session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        assert_eq!(
+            mac.configuration.data_rate,
+            DR::_5,
+            "ADR backoff must raise TX power before lowering the data rate"
+        );
+        assert_eq!(mac.configuration.tx_power, mac.region.check_tx_power(0).flatten());
+
+        // The next ADR_ACK_DELAY lowers the data rate.
+        for _ in 0..super::ADR_ACK_DELAY {
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        }
+        assert_eq!(mac.configuration.data_rate, DR::_4);
+        assert_eq!(mac.configuration.tx_power, mac.region.check_tx_power(0).flatten());
     }
 
     #[test]
@@ -772,15 +1381,23 @@ mod tests {
         let mut session = session();
         session.adr_ack_cnt = (super::ADR_ACK_LIMIT + super::ADR_ACK_DELAY - 1) as u32;
 
-        // First backoff step: the data rate drops to DR0, NbTrans untouched.
-        session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        // First backoff step raises TX power, leaving the data rate and
+        // NbTrans untouched.
+        session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        assert_eq!(mac.configuration.data_rate, DR::_1);
+        assert_eq!(mac.configuration.nb_trans, 5);
+
+        // Next backoff step lowers the data rate to DR0, NbTrans untouched.
+        for _ in 0..super::ADR_ACK_DELAY {
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        }
         assert_eq!(mac.configuration.data_rate, DR::_0);
         assert_eq!(mac.configuration.nb_trans, 5);
 
         // Next backoff step: already at the lowest data rate, so NbTrans
         // is reset to 1.
         for _ in 0..super::ADR_ACK_DELAY {
-            session.rx2_complete(&mut mac.configuration, &mut mac.region);
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         }
         assert_eq!(mac.configuration.data_rate, DR::_0);
         assert_eq!(mac.configuration.nb_trans, 1);
@@ -797,23 +1414,29 @@ mod tests {
         mac.region.channel_mask_set(mask);
         session.adr_ack_cnt = (super::ADR_ACK_LIMIT + super::ADR_ACK_DELAY - 1) as u32;
 
-        // Backoff step at the lowest data rate re-enables the channel.
-        session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        // First backoff step only raises TX power.
+        session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        let mask = mac.region.channel_mask_get();
+        assert!(!mask.is_enabled(1).unwrap());
 
+        // Next backoff step at the lowest data rate re-enables the channel.
+        for _ in 0..super::ADR_ACK_DELAY {
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        }
         let mask = mac.region.channel_mask_get();
         assert!(mask.is_enabled(1).unwrap());
     }
 
     #[test]
-    fn adr_ack_req_stops_at_lowest_supported_datarate() {
+    fn adr_ack_req_stays_set_at_lowest_supported_datarate() {
         let mut mac = eu868_mac();
         mac.configuration.data_rate = DR::_0;
         let mut session = session();
-        session.adr_ack_cnt = super::ADR_ACK_LIMIT as u32;
+        session.adr_ack_cnt = (super::ADR_ACK_LIMIT + super::ADR_ACK_DELAY) as u32;
 
         let fctrl = uplink_fctrl(&mut session, &mac);
         assert!(fctrl.adr());
-        assert!(!fctrl.adr_ack_req());
+        assert!(fctrl.adr_ack_req());
     }
 
     /// A deterministic RNG returning consecutive u32 values so tests can
@@ -844,6 +1467,53 @@ mod tests {
     }
 
     #[test]
+    fn prepare_buffer_reports_dropped_application_payload() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        let configuration = mac.configuration;
+        let max_mac_payload_len =
+            mac.region.get_max_payload_length(configuration.data_rate, false, false);
+        let session = mac.get_session_mut().unwrap();
+        for _ in 0..8 {
+            session.uplink.add_mac_command(LinkADRAnsCreator::new());
+        }
+
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        session
+            .prepare_buffer::<256>(
+                &SendData { data: &[1, 2, 3], fport: 1, confirmed: false },
+                &mut tx,
+                &configuration,
+                max_mac_payload_len,
+            )
+            .unwrap();
+
+        assert!(session.take_payload_dropped());
+        assert!(!session.take_payload_dropped());
+    }
+
+    #[test]
+    fn send_reports_dropped_application_payload() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        for _ in 0..8 {
+            mac.get_session_mut().unwrap().uplink.add_mac_command(LinkADRAnsCreator::new());
+        }
+
+        let mut rng = SeqRng(0);
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        mac.send::<SeqRng, 256>(
+            &mut rng,
+            &mut tx,
+            &SendData { data: &[1, 2, 3], fport: 1, confirmed: false },
+        )
+        .unwrap();
+
+        assert!(mac.take_payload_dropped());
+        assert!(!mac.take_payload_dropped());
+    }
+
+    #[test]
     fn retransmission_reselects_channel() {
         let mut mac = eu868_mac();
         mac.set_session(session());
@@ -863,7 +1533,7 @@ mod tests {
         // retransmission hops to another channel at the same data rate, and
         // its RX1 window follows the new channel
         assert_ne!(first.rf.frequency, second.rf.frequency);
-        assert_eq!(first.rf.bb, second.rf.bb);
+        assert_eq!(first.rf.modulation, second.rf.modulation);
         assert_ne!(first_windows.rx1.frequency, second_windows.rx1.frequency);
     }
 
@@ -884,14 +1554,17 @@ mod tests {
     }
 
     #[test]
-    fn rx2_complete_without_retransmission_consumes_fcnt() {
+    fn rx2_complete_without_retransmission_finalizes_the_cycle() {
         let mut mac = eu868_mac();
         let mut session = session();
         session.retransmissions = 1;
 
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::RxComplete));
-        assert_eq!(session.fcnt_up, 1);
+        // The FCntUp was consumed when the frame was prepared, not when the
+        // cycle completes.
+        assert_eq!(session.fcnt_up, 0);
         assert_eq!(session.retransmissions, 0);
     }
 
@@ -902,19 +1575,23 @@ mod tests {
         let mut session = session();
         session.retransmissions = 1;
 
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::Retransmit));
         assert_eq!(session.fcnt_up, 0);
         assert_eq!(session.retransmissions, 2);
 
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::Retransmit));
         assert_eq!(session.retransmissions, 3);
 
-        // Third transmission done: the FCntUp is consumed.
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        // Third transmission done: the cycle completes (the FCntUp was
+        // consumed when the frame was prepared).
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::RxComplete));
-        assert_eq!(session.fcnt_up, 1);
+        assert_eq!(session.fcnt_up, 0);
         assert_eq!(session.retransmissions, 0);
     }
 
@@ -926,15 +1603,21 @@ mod tests {
         session.retransmissions = 1;
 
         for expected in 2..=15 {
-            let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+            let response = session.rx2_complete(
+                &mut mac.configuration,
+                &mut mac.region,
+                ModulationSupport::LORA,
+            );
             assert!(matches!(response, Response::Retransmit));
             assert_eq!(session.retransmissions, expected);
             assert_eq!(session.fcnt_up, 0);
         }
-        // 15th transmission done: the FCntUp is consumed
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        // 15th transmission done: the cycle completes (the FCntUp was
+        // consumed when the frame was prepared)
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::RxComplete));
-        assert_eq!(session.fcnt_up, 1);
+        assert_eq!(session.fcnt_up, 0);
     }
 
     #[test]
@@ -945,45 +1628,55 @@ mod tests {
         session.retransmissions = 1;
 
         // Two retransmissions of the same FCntUp: ADRACKCnt must stay put.
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::Retransmit));
         assert_eq!(session.adr_ack_cnt, 0);
 
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::Retransmit));
         assert_eq!(session.adr_ack_cnt, 0);
 
-        // The third transmission completes the cycle and consumes the
-        // FCntUp: only now does ADRACKCnt advance, and by exactly one.
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        // The third transmission completes the cycle: only now does
+        // ADRACKCnt advance, and by exactly one (the FCntUp was consumed
+        // when the frame was prepared).
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::RxComplete));
-        assert_eq!(session.fcnt_up, 1);
+        assert_eq!(session.fcnt_up, 0);
         assert_eq!(session.adr_ack_cnt, 1);
     }
 
     #[test]
-    fn rx2_complete_exhausted_fcnt_expires_instead_of_retransmitting() {
+    fn rx2_complete_terminal_counter_retransmits_the_prepared_frame() {
         let mut mac = eu868_mac();
         mac.configuration.nb_trans = 4;
         let mut session = session();
+        // The in-flight frame (FCntUp 0xFFFF_FFFE) was prepared before the
+        // counter reached its terminal value; retransmissions reuse the
+        // prepared buffer, so the cycle continues.
         session.fcnt_up = 0xFFFF_FFFF;
         session.retransmissions = 1;
 
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
-        assert!(matches!(response, Response::SessionExpired));
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
+        assert!(matches!(response, Response::Retransmit));
     }
 
     #[test]
-    fn rx2_complete_without_uplink_in_flight_consumes_fcnt() {
+    fn rx2_complete_without_uplink_in_flight_finalizes_the_cycle() {
         // retransmissions == 0 (join, multicast setup, certification): the
-        // FCntUp is consumed even when NbTrans > 1.
+        // cycle completes even when NbTrans > 1; the FCntUp was consumed when
+        // the frame was prepared.
         let mut mac = eu868_mac();
         mac.configuration.nb_trans = 4;
         let mut session = session();
 
-        let response = session.rx2_complete(&mut mac.configuration, &mut mac.region);
+        let response =
+            session.rx2_complete(&mut mac.configuration, &mut mac.region, ModulationSupport::LORA);
         assert!(matches!(response, Response::RxComplete));
-        assert_eq!(session.fcnt_up, 1);
+        assert_eq!(session.fcnt_up, 0);
     }
 
     /// FPort 0 sends the queued MAC commands as the FRMPayload (encrypted
@@ -1000,13 +1693,22 @@ mod tests {
         session.uplink.add_mac_command(cmd);
 
         let mut tx: RadioBuffer<256> = RadioBuffer::new();
-        let mac = Mac::new(region::Configuration::new(region::Region::EU868), 14, 0);
-        session.prepare_buffer::<256>(
-            &SendData { data: &[], fport: 0, confirmed: false },
-            &mut tx,
-            &mac.configuration,
-            &mac.region,
+        let mac = Mac::new(
+            region::Configuration::new(region::Region::EU868),
+            14,
+            0,
+            ModulationSupport::LORA,
         );
+        let max_mac_payload_len =
+            mac.region.get_max_payload_length(mac.configuration.data_rate, false, false);
+        session
+            .prepare_buffer::<256>(
+                &SendData { data: &[], fport: 0, confirmed: false },
+                &mut tx,
+                &mac.configuration,
+                max_mac_payload_len,
+            )
+            .unwrap();
 
         let bytes = tx.as_mut_for_read();
         let nwk_crypto = DefaultCrypto::new(nwkskey.inner());
@@ -1071,5 +1773,48 @@ mod tests {
         // Reconstruction that would overflow the 32-bit counter is rejected
         // rather than wrapping to a smaller value.
         assert_eq!(next_fcnt_down(Some(0xFFFF_FFFE), 0), None);
+    }
+
+    #[test]
+    fn set_datarate_honors_the_radio_modulation_support() {
+        // LoRa-only radio: the device certifies to the highest set the
+        // radio satisfies (DR0..=DR5), so DR6 (LoRa SF7/250k) and DR7
+        // (FSK) are rejected even though the region defines them.
+        let mut mac = eu868_mac();
+        mac.configuration.adr_enabled = false;
+        assert_eq!(mac.set_datarate(DR::_6), Err(SetDatarateError::UnsupportedDataRate));
+        assert_eq!(mac.set_datarate(DR::_7), Err(SetDatarateError::UnsupportedDataRate));
+
+        // FSK-capable radio: the same DR6 and DR7 are accepted.
+        let mut fsk_mac = Mac::new(
+            region::Configuration::new(region::Region::EU868),
+            14,
+            0,
+            ModulationSupport { fsk: true, lr_fhss: false },
+        );
+        fsk_mac.configuration.adr_enabled = false;
+        fsk_mac.region.handle_new_channel(
+            3,
+            867_100_000,
+            Some(lorawan::types::DataRateRange::new_range(DR::_0, DR::_7)),
+            ModulationSupport { fsk: true, lr_fhss: false },
+        );
+        assert_eq!(fsk_mac.set_datarate(DR::_6), Ok(()));
+        assert_eq!(fsk_mac.set_datarate(DR::_7), Ok(()));
+        // The radio still has no FHSS: DR8 is rejected.
+        assert_eq!(fsk_mac.set_datarate(DR::_8), Err(SetDatarateError::UnsupportedDataRate));
+    }
+
+    #[test]
+    fn adr_backoff_skips_unsupported_datarates() {
+        let region = region::Configuration::new(region::Region::EU868);
+        // LoRa-only radio at DR8 (FHSS): the certified set stops at DR5,
+        // so the backoff lands there.
+        assert_eq!(next_lower_datarate(ModulationSupport::LORA, &region, DR::_8), Some(DR::_5));
+        // With FSK support, DR8 backs off to the FSK DR7.
+        let support = ModulationSupport { fsk: true, lr_fhss: false };
+        assert_eq!(next_lower_datarate(support, &region, DR::_8), Some(DR::_7));
+        // An FSK-capable radio left on DR7 backs off to DR6.
+        assert_eq!(next_lower_datarate(support, &region, DR::_7), Some(DR::_6));
     }
 }

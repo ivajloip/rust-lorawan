@@ -7,6 +7,7 @@ use crate::maccommands::Error;
 
 #[derive(Debug, PartialEq, CommandHandler)]
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+#[non_exhaustive]
 pub enum DownlinkDUTCommand<'a> {
     /// Request to reset the Microcontroller Unit
     #[cmd(cid = 0x01, len = 0)]
@@ -16,9 +17,17 @@ pub enum DownlinkDUTCommand<'a> {
     #[cmd(cid = 0x02, len = 0)]
     DutJoinReq(DutJoinReqPayload),
 
+    /// Request to switch the end-device class
+    #[cmd(cid = 0x03, len = 1)]
+    SwitchClassReq(SwitchClassReqPayload<'a>),
+
     /// Request to activate/deactivate Adaptive Data Rate (ADR)
     #[cmd(cid = 0x04, len = 1)]
     AdrBitChangeReq(AdrBitChangeReqPayload<'a>),
+
+    /// Request to activate/deactivate regional duty-cycle enforcement
+    #[cmd(cid = 0x05, len = 1)]
+    RegionalDutyCycleCtrlReq(RegionalDutyCycleCtrlReqPayload<'a>),
 
     /// Change uplink periodicity to the provided value
     #[cmd(cid = 0x06, len = 1)]
@@ -41,6 +50,14 @@ pub enum DownlinkDUTCommand<'a> {
     #[cmd(cid = 0x20, len = 0)]
     LinkCheckReq(LinkCheckReqPayload),
 
+    /// Requests the DUT to send a DeviceTimeReq MAC command.
+    #[cmd(cid = 0x21, len = 0)]
+    DeviceTimeReq(DeviceTimeReqPayload),
+
+    /// Request to disable the processing of data received on FPort 224 and reset the DUT
+    #[cmd(cid = 0x7e, len = 0)]
+    DutFPort224DisableReq(DutFPort224DisableReqPayload),
+
     /// Request to send firmware version, LoRaWAN version, and regional parameters version
     #[cmd(cid = 0x7f, len = 0)]
     DutVersionsReq(DutVersionsReqPayload),
@@ -48,6 +65,7 @@ pub enum DownlinkDUTCommand<'a> {
 
 #[derive(Debug, PartialEq, CommandHandler)]
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+#[non_exhaustive]
 pub enum UplinkDUTCommand<'a> {
     /// Returns data sent by EchoIncPayloadReq, where each byte except the initial CID is incremented by 1
     #[cmd(cid = 0x08)]
@@ -98,6 +116,38 @@ pub trait UnimplementedCreator {
 
     fn len(&self) -> usize {
         unimplemented!()
+    }
+}
+
+/// Device class requested by `SwitchClassReq`.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+pub enum DeviceClass {
+    A,
+    B,
+    C,
+}
+
+impl RegionalDutyCycleCtrlReqPayload<'_> {
+    /// Whether regional duty-cycle enforcement should be enabled.
+    pub fn duty_cycle(&self) -> Result<bool, Error> {
+        match self.0[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::RFU),
+        }
+    }
+}
+
+impl SwitchClassReqPayload<'_> {
+    /// Requested device class.
+    pub fn class(&self) -> Result<DeviceClass, Error> {
+        match self.0[0] {
+            0 => Ok(DeviceClass::A),
+            1 => Ok(DeviceClass::B),
+            2 => Ok(DeviceClass::C),
+            _ => Err(Error::RFU),
+        }
     }
 }
 
@@ -173,6 +223,10 @@ impl EchoIncPayloadAnsCreator {
     }
     pub const fn cid(&self) -> u8 {
         EchoIncPayloadAnsPayload::cid()
+    }
+    /// Maximum number of echoed data bytes, excluding the CID.
+    pub const fn max_payload_len() -> usize {
+        EchoIncPayloadAnsPayload::max_len()
     }
     /// Get the length including CID.
     #[allow(clippy::len_without_is_empty)]

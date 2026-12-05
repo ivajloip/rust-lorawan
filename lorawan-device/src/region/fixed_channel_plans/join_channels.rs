@@ -10,6 +10,8 @@ pub(crate) struct JoinChannels {
     pub num_retries: usize,
     /// Preferred subband
     preferred_subband: Option<Subband>,
+    /// The preferred subband has served this join cycle and no longer applies to it.
+    bias_spent: bool,
     /// Channels that have been attempted.
     pub(crate) available_channels: AvailableChannels,
     /// The channel used for the previous join request.
@@ -17,18 +19,25 @@ pub(crate) struct JoinChannels {
 }
 
 impl JoinChannels {
+    /// The preferred subband, while it still applies to this join cycle.
+    fn bias(&self) -> Option<Subband> {
+        if self.bias_spent {
+            None
+        } else {
+            self.preferred_subband
+        }
+    }
+
     pub(crate) fn has_bias_and_not_exhausted(&self) -> bool {
         // there are remaining retries AND we have not yet been reset
-        self.preferred_subband.is_some()
-            && self.num_retries < self.max_retries
-            && self.num_retries != 0
+        self.bias().is_some() && self.num_retries < self.max_retries && self.num_retries != 0
     }
 
     /// The first data channel will always be some random channel (possibly the same as previous)
     /// of the preferred subband. Returns None if there is no preferred subband.
     pub(crate) fn first_data_channel(&mut self, rng: &mut impl RngCore) -> Option<u8> {
-        if self.preferred_subband.is_some() && self.num_retries != 0 {
-            self.clear_join_bias();
+        if self.bias().is_some() && self.num_retries != 0 {
+            self.bias_spent = true;
             // determine which subband the successful join was sent on
             let sb = if self.previous_channel < 64 {
                 self.previous_channel / 8
@@ -45,6 +54,7 @@ impl JoinChannels {
     pub(crate) fn set_join_bias(&mut self, subband: Subband, max_retries: usize) {
         self.preferred_subband = Some(subband);
         self.max_retries = max_retries;
+        self.bias_spent = false;
     }
 
     pub(crate) fn clear_join_bias(&mut self) {
@@ -58,8 +68,18 @@ impl JoinChannels {
         self.available_channels = AvailableChannels::default();
     }
 
+    /// Start a new join cycle: the first join attempt after a session, or the first
+    /// ever. The configured bias applies again and the channel walk starts over.
+    pub(crate) fn start_join_cycle(&mut self) {
+        *self = Self {
+            max_retries: self.max_retries,
+            preferred_subband: self.preferred_subband,
+            ..Default::default()
+        };
+    }
+
     pub(crate) fn get_next_channel(&mut self, rng: &mut impl RngCore) -> u8 {
-        match (self.preferred_subband, self.num_retries.cmp(&self.max_retries)) {
+        match (self.bias(), self.num_retries.cmp(&self.max_retries)) {
             (Some(sb), Ordering::Less) => {
                 self.num_retries += 1;
                 // pick a  random number 0-7 on the preferred subband
@@ -171,8 +191,10 @@ macro_rules! impl_join_bias {
             }
 
             /// Specify a preferred subband when joining the network. Only the first join attempt
-            /// will occur on this subband. After that, each bank will be attempted sequentially
-            /// as described in the US915/AU915 regional specifications.
+            /// of each join cycle will occur on this subband. After that, each bank will be
+            /// attempted sequentially as described in the US915/AU915 regional specifications.
+            /// A join cycle starts with the first Join-Request and with each one that follows
+            /// a session or a reset.
             pub fn set_join_bias(&mut self, subband: Subband) {
                 self.0.join_channels.set_join_bias(subband, 1)
             }
@@ -214,6 +236,7 @@ impl_join_bias!(US915);
 mod test {
     use super::*;
     use crate::mac::Response;
+    use crate::radio::ModulationSupport;
     use crate::{
         AppEui, AppKey, DevEui, NetworkCredentials,
         mac::{Mac, SendData},
@@ -292,6 +315,21 @@ mod test {
         }
     }
 
+    #[test]
+    fn test_join_bias_applies_to_every_join_cycle() {
+        let mut rng = rand_core::OsRng;
+        let mut join_channels = JoinChannels::default();
+        join_channels.set_join_bias(Subband::_2, 1);
+        assert!((8..16).contains(&join_channels.get_next_channel(&mut rng)));
+        // The first data uplink after the join stays on the subband that worked,
+        // and the bias is spent for this cycle.
+        assert!(matches!(join_channels.first_data_channel(&mut rng), Some(8..16)));
+        assert!(join_channels.first_data_channel(&mut rng).is_none());
+
+        join_channels.start_join_cycle();
+        assert!((8..16).contains(&join_channels.get_next_channel(&mut rng)));
+    }
+
     /// A standard (unbiased) US915 join walk hits the 500 kHz bank (channels 64-71) once every
     /// 9 attempts, where the join is forced to DR4. RX1 must then be derived from DR4 (=> DR13),
     /// not from the device's configured data rate.
@@ -300,7 +338,7 @@ mod test {
         use lora_modulation::{Bandwidth, SpreadingFactor};
 
         let mut rng = rand_core::OsRng;
-        let mut mac = Mac::new(US915::new().into(), 21, 2);
+        let mut mac = Mac::new(US915::new().into(), 21, 2, ModulationSupport::LORA);
         let mut buf: RadioBuffer<255> = RadioBuffer::new();
         let credentials = NetworkCredentials::new(
             AppEui::from([0x0; 8]),
@@ -311,24 +349,24 @@ mod test {
         let mut checked_fat_bank = false;
         for _ in 0..9 {
             let (tx_config, rx_windows, _) =
-                mac.join_otaa::<_, 255>(&mut rng, credentials.clone(), &mut buf);
-            if tx_config.rf.bb.bw == Bandwidth::_500KHz {
+                mac.join_otaa::<_, 255>(&mut rng, credentials.clone(), &mut buf).unwrap();
+            if tx_config.rf.modulation.lora().unwrap().bw == Bandwidth::_500KHz {
                 // Join on the fat bank is forced to DR4 (SF8/500kHz)...
-                assert_eq!(tx_config.rf.bb.sf, SpreadingFactor::_8);
+                assert_eq!(tx_config.rf.modulation.lora().unwrap().sf, SpreadingFactor::_8);
                 // ...so RX1 must open at DR13 (SF7/500kHz), not at the DR derived from the
                 // device's configured data rate (DR0 => RX1 DR10, SF10/500kHz).
-                assert_eq!(rx_windows.rx1.bb.bw, Bandwidth::_500KHz);
-                assert_eq!(rx_windows.rx1.bb.sf, SpreadingFactor::_7);
+                assert_eq!(rx_windows.rx1.modulation.lora().unwrap().bw, Bandwidth::_500KHz);
+                assert_eq!(rx_windows.rx1.modulation.lora().unwrap().sf, SpreadingFactor::_7);
                 checked_fat_bank = true;
             } else {
                 // Joins on 125 kHz channels are forced to DR0 => RX1 at DR10 (SF10/500kHz)
-                assert_eq!(tx_config.rf.bb.sf, SpreadingFactor::_10);
-                assert_eq!(rx_windows.rx1.bb.bw, Bandwidth::_500KHz);
-                assert_eq!(rx_windows.rx1.bb.sf, SpreadingFactor::_10);
+                assert_eq!(tx_config.rf.modulation.lora().unwrap().sf, SpreadingFactor::_10);
+                assert_eq!(rx_windows.rx1.modulation.lora().unwrap().bw, Bandwidth::_500KHz);
+                assert_eq!(rx_windows.rx1.modulation.lora().unwrap().sf, SpreadingFactor::_10);
             }
             // RX2 is always DR8 (SF12/500kHz) at 923.3 MHz for US915
             assert_eq!(rx_windows.rx2.frequency, 923_300_000);
-            assert_eq!(rx_windows.rx2.bb.sf, SpreadingFactor::_12);
+            assert_eq!(rx_windows.rx2.modulation.lora().unwrap().sf, SpreadingFactor::_12);
             mac.rx2_complete();
         }
         assert!(checked_fat_bank, "9 join attempts must include one 500 kHz channel");
@@ -338,18 +376,20 @@ mod test {
     fn test_full_mac_compliant_bias() {
         let mut us915 = US915::new();
         us915.set_join_bias(Subband::_2);
-        let mut mac = Mac::new(us915.into(), 21, 2);
+        let mut mac = Mac::new(us915.into(), 21, 2, ModulationSupport::LORA);
 
         let mut buf: RadioBuffer<255> = RadioBuffer::new();
-        let (tx_config, rx_windows, _dev_nonce) = mac.join_otaa::<_, 255>(
-            &mut rand::rngs::OsRng,
-            NetworkCredentials::new(
-                AppEui::from([0x0; 8]),
-                DevEui::from([0x0; 8]),
-                AppKey::from(get_key()),
-            ),
-            &mut buf,
-        );
+        let (tx_config, rx_windows, _dev_nonce) = mac
+            .join_otaa::<_, 255>(
+                &mut rand::rngs::OsRng,
+                NetworkCredentials::new(
+                    AppEui::from([0x0; 8]),
+                    DevEui::from([0x0; 8]),
+                    AppKey::from(get_key()),
+                ),
+                &mut buf,
+            )
+            .unwrap();
         // Confirm that the join request occurs on our subband
         assert!(
             tx_config.rf.frequency >= 903_900_000,
@@ -371,7 +411,7 @@ mod test {
         buf.clear();
         buf.extend_from_slice(&rx_buf[..len]).unwrap();
 
-        let response = mac.handle_rx::<255, 3>(&mut buf, &mut downlinks, 0, &rx_windows.rx1);
+        let response = mac.handle_rx::<255, 3>(&mut buf, &mut downlinks, 0, &rx_windows.rx1, &());
         if let Response::JoinSuccess = response {
         } else {
             panic!("Did not receive join success");
@@ -400,18 +440,20 @@ mod test {
     fn test_full_mac_non_compliant_bias() {
         let mut us915 = US915::new();
         us915.set_join_bias_and_noncompliant_retries(Subband::_2, 8);
-        let mut mac = Mac::new(us915.into(), 21, 2);
+        let mut mac = Mac::new(us915.into(), 21, 2, ModulationSupport::LORA);
 
         let mut buf: RadioBuffer<255> = RadioBuffer::new();
-        let (tx_config, rx_windows, _dev_nonce) = mac.join_otaa::<_, 255>(
-            &mut rand::rngs::OsRng,
-            NetworkCredentials::new(
-                AppEui::from([0x0; 8]),
-                DevEui::from([0x0; 8]),
-                AppKey::from(get_key()),
-            ),
-            &mut buf,
-        );
+        let (tx_config, rx_windows, _dev_nonce) = mac
+            .join_otaa::<_, 255>(
+                &mut rand::rngs::OsRng,
+                NetworkCredentials::new(
+                    AppEui::from([0x0; 8]),
+                    DevEui::from([0x0; 8]),
+                    AppKey::from(get_key()),
+                ),
+                &mut buf,
+            )
+            .unwrap();
         // Confirm that the join request occurs on our subband
         assert!(
             tx_config.rf.frequency >= 903_900_000,
@@ -432,7 +474,7 @@ mod test {
         let len = handle_join_request::<0>(Some(uplink), tx_config.rf, &mut rx_buf);
         buf.clear();
         buf.extend_from_slice(&rx_buf[..len]).unwrap();
-        let response = mac.handle_rx::<255, 3>(&mut buf, &mut downlinks, 0, &rx_windows.rx1);
+        let response = mac.handle_rx::<255, 3>(&mut buf, &mut downlinks, 0, &rx_windows.rx1, &());
         if let Response::JoinSuccess = response {
         } else {
             panic!("Did not receive JoinSuccess")

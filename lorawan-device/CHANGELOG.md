@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## Unreleased
 
+- Breaking: `RfConfig::bb` is now `RfConfig::modulation`, a `Modulation` that
+  is LoRa, FSK or LR-FHSS. A `PhyRxTx` implementation gets the LoRa parameters
+  with `rf.modulation.lora()`
+- Add `PhyRxTx::MODULATION_SUPPORT` (LoRa only by default) for a radio to
+  declare FSK and LR-FHSS support. A data rate is usable only when the radio
+  covers a whole RP002 data rate option of the region
+- Breaking: AS923 and EU433 no longer accept DR6 on a LoRa-only radio, since
+  DR6 is part of the DR0 to DR7 option, which also needs FSK (DR7)
+- A data rate set with `Device::set_datarate` (ADR disabled) is kept across
+  joins, limited to what the default channels support. Enabling ADR again
+  hands the data rate back to the network
+- Add optional non-volatile storage to `async_device::Device` (`nvm` module).
+  With a store (`Device::restore`, `Device::restore_with_seed`) the device
+  follows the LoRaWAN 1.0.4 join rules: a persisted monotonic DevNonce and a
+  JoinNonce replay check. Without a store nothing changes
+- certification: persist the FPort 224 state in the identity and handle
+  `DutFPort224DisableReq`; `Device::disable_certification` closes the port from
+  the application
+- certification: clip an EchoIncPayloadAns to the current data rate's maximum payload, counting the MAC answers it carries in FOpts
+- Add `device.take_payload_dropped()` which signals the application to handle cases where pending MAC answers do not fit in FOpts, are sent automatically in FPort 0, and the application payload is dropped
 - Move to Rust edition 2024 (requires Rust 1.85+)
 - Add per-datarate receive-window timing to the async radio interface
 - Deprecate NewSKey in favor of more commonly used NwkSKey
@@ -18,6 +38,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Add NbTrans automatic retransmission handling in `async_device` and
   `nb_device`. Confirmed uplinks wait `RETRANSMIT_TIMEOUT` before each repeat
   and before reporting `NoAck`, so `send()` returns later when no ACK arrives
+- Breaking: `async_device::Timer` methods take `&self`; `at` and `delay_ms`
+  return `impl Future` instead of being `async fn`
+- Add `async_device::Timer::now_ms`: the monotonic milliseconds since the
+  timer was created, or `None` when the timer keeps no clock
 
 ## [v0.12.1]
 

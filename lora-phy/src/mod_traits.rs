@@ -1,4 +1,6 @@
 use embedded_hal_async::delay::DelayNs;
+#[cfg(feature = "lorawan-radio")]
+use lorawan_device::async_device::radio::ModulationSupport;
 
 use crate::mod_params::*;
 
@@ -27,12 +29,23 @@ pub enum IrqState {
     PreambleReceived,
     /// Runs the loop until the operation is fully complete
     Done,
+    /// The channel activity detection finished and found activity
+    /// (`Done` is a CAD that finished on a quiet channel)
+    CadDetected,
 }
 
-/// Functions implemented for a specific kind of LoRa chip, called internally by the outward facing
-/// LoRa physical layer API
+/// Functions implemented for a specific kind of LoRa chip, called internally
+/// by the outward facing LoRa physical layer API
 #[allow(async_fn_in_trait)]
 pub trait RadioKind {
+    /// Modulations this radio implementation can transmit and receive.
+    ///
+    /// Advertises which modulations driver implements.
+    ///
+    /// Defaults to LoRa only.
+    #[cfg(feature = "lorawan-radio")]
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
+
     /// Minimum preamble-detection window, in symbols, for a single receive.
     ///
     /// LoRaWAN receive-window timing adds this many symbols beyond the
@@ -150,16 +163,11 @@ pub trait RadioKind {
     async fn process_irq_event(
         &mut self,
         radio_mode: RadioMode,
-        cad_activity_detected: Option<&mut bool>,
         clear_interrupts: bool,
     ) -> Result<Option<IrqState>, RadioError>;
 
     /// Get IRQ state
-    async fn get_irq_state(
-        &mut self,
-        radio_mode: RadioMode,
-        cad_activity_detected: Option<&mut bool>,
-    ) -> Result<Option<IrqState>, RadioError>;
+    async fn get_irq_state(&mut self, radio_mode: RadioMode) -> Result<Option<IrqState>, RadioError>;
     /// Clear IRQ status
     async fn clear_irq_status(&mut self) -> Result<(), RadioError>;
 }

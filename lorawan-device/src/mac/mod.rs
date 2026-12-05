@@ -2,13 +2,14 @@
 //! Manages state internally while providing client with transmit and receive frequencies, while writing to and
 //! decrypting from send and receive buffers.
 
+use crate::radio::ModulationSupport;
 use crate::{
-    AppSKey, Downlink, NwkSKey,
+    AppSKey, DeviceHandler, Downlink, NwkSKey, SetDatarateError,
+    nvm::PersistentIdentity,
     radio::{self, RadioBuffer, RfConfig, RxConfig, RxMode},
     region,
 };
 use heapless::Vec;
-use lora_modulation::BaseBandModulationParams;
 use lorawan::maccommands::SerializableMacCommand;
 use lorawan::parser::DevAddr;
 use lorawan::types::DR;
@@ -32,6 +33,8 @@ pub(crate) mod uplink;
 pub(crate) mod certification;
 #[cfg(feature = "multicast")]
 pub(crate) mod multicast;
+#[cfg(any(feature = "certification", feature = "multicast"))]
+pub(crate) mod scheduler;
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum Frame {
@@ -86,26 +89,94 @@ pub struct Configuration {
     /// When true, uplinks set the FCtrl ADR bit so the network may manage
     /// data rate and TX power via LinkADRReq.
     pub(crate) adr_enabled: bool,
+    /// Application-selected ADR setting, reapplied after network resets.
+    pub(crate) adr_override: Option<bool>,
+    /// Application-selected data rate, reapplied after network resets while
+    /// ADR is disabled.
+    pub(crate) data_rate_override: Option<DR>,
     /// Number of transmissions of each uplink (LoRaWAN 1.0.4 NbTrans), set by
     /// the network via LinkADRReq: 1..=15 transmissions per FCntUp. Defaults
     /// to 1 (no retransmission).
     pub(crate) nb_trans: u8,
 }
 
+impl Configuration {
+    /// Default network parameters for a fresh join.
+    fn default_for_region(region: &region::Configuration) -> Self {
+        Self {
+            data_rate: region.get_default_datarate(),
+            rx1_delay: region::constants::RECEIVE_DELAY1,
+            rx1_dr_offset: 0,
+            join_accept_delay1: region::constants::JOIN_ACCEPT_DELAY1,
+            join_accept_delay2: region::constants::JOIN_ACCEPT_DELAY2,
+            rx2_data_rate: None,
+            rx2_frequency: None,
+            tx_power: None,
+            adr_enabled: true,
+            adr_override: None,
+            data_rate_override: None,
+            nb_trans: 1,
+        }
+    }
+
+    fn reset(&mut self, region: &region::Configuration) {
+        let adr_override = self.adr_override;
+        let data_rate_override = self.data_rate_override;
+        *self = Self::default_for_region(region);
+        self.adr_override = adr_override;
+        self.data_rate_override = data_rate_override;
+        if let Some(enabled) = adr_override {
+            self.adr_enabled = enabled;
+        }
+        // The reset restored the default channels, which may not support the
+        // application's data rate: use the highest one they do.
+        if !self.adr_enabled
+            && let Some(datarate) = data_rate_override
+            && let Some(datarate) =
+                region.highest_supported_datarate(&region.channel_mask_get(), datarate)
+        {
+            self.data_rate = datarate;
+        }
+    }
+
+    /// Apply an ADR setting chosen by the application or by the certification
+    /// protocol. Enabling ADR hands the data rate back to the network.
+    pub(crate) fn set_adr(&mut self, enabled: bool) {
+        self.adr_enabled = enabled;
+        self.adr_override = Some(enabled);
+        if enabled {
+            self.data_rate_override = None;
+        }
+    }
+}
+
+/// Restore the region's default channels and reset the MAC network parameters.
+/// The caller applies any Join-Accept overrides (RXDelay, RX2DataRate,
+/// RX1DROffset) and CFList afterwards.
+fn reset_network(region: &mut region::Configuration, configuration: &mut Configuration) {
+    region.reset();
+    configuration.reset(region);
+}
+
 pub(crate) struct Mac {
     pub configuration: Configuration,
     pub region: region::Configuration,
     board_eirp: BoardEirp,
+    /// Modulations supported by radio
+    modulation_support: ModulationSupport,
     state: State,
+    /// Whether the last prepared uplink dropped non-empty application data.
+    payload_dropped: bool,
+    /// 1.0.4 join anti-replay counters; `None` keeps the 1.0.2 behavior (random
+    /// DevNonce, no JoinNonce check). Set only when a persistent store backs them.
+    identity: Option<PersistentIdentity>,
     #[cfg(feature = "certification")]
     certification: certification::Certification,
-    /// Actual TX duration and RX windows of the prepared certification answer
-    /// uplink, stashed by the device after transmitting it, for the send loop
-    /// which runs its RX windows and any NbTrans retransmissions.
-    #[cfg(feature = "certification")]
-    pending_cert_rx: Option<(u32, RxWindows)>,
     #[cfg(feature = "multicast")]
     pub multicast: multicast::Multicast,
+    /// The uplink scheduler; owns the pending package answers.
+    #[cfg(any(feature = "certification", feature = "multicast"))]
+    scheduler: scheduler::Scheduler,
 }
 
 struct BoardEirp {
@@ -124,6 +195,12 @@ pub(crate) enum State {
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 pub enum Error {
     NotJoined,
+    /// The persisted DevNonce counter reached `u16::MAX`; this identity can no longer join.
+    /// TR001 (Remedy #2) has the device switch to another JoinEUI at this point; that is
+    /// not supported yet.
+    DevNonceExhausted,
+    /// FCntUp counter has reached 0xFFFF_FFFF, no further uplinks can be prepared.
+    SessionExpired,
     #[cfg(feature = "multicast")]
     Multicast(multicast::Error),
 }
@@ -137,30 +214,27 @@ pub struct SendData<'a> {
 pub(crate) type Result<T = ()> = core::result::Result<T, Error>;
 
 impl Mac {
-    pub(crate) fn new(region: region::Configuration, max_power: u8, antenna_gain: i8) -> Self {
-        let data_rate = region.get_default_datarate();
+    pub(crate) fn new(
+        region: region::Configuration,
+        max_power: u8,
+        antenna_gain: i8,
+        modulation_support: ModulationSupport,
+    ) -> Self {
+        let configuration = Configuration::default_for_region(&region);
         Self {
             board_eirp: BoardEirp { max_power, antenna_gain },
             region,
+            modulation_support,
             state: State::Unjoined,
-            configuration: Configuration {
-                data_rate,
-                rx1_delay: region::constants::RECEIVE_DELAY1,
-                rx1_dr_offset: 0,
-                join_accept_delay1: region::constants::JOIN_ACCEPT_DELAY1,
-                join_accept_delay2: region::constants::JOIN_ACCEPT_DELAY2,
-                rx2_data_rate: None,
-                rx2_frequency: None,
-                tx_power: None,
-                adr_enabled: true,
-                nb_trans: 1,
-            },
+            payload_dropped: false,
+            identity: None,
+            configuration,
             #[cfg(feature = "certification")]
             certification: certification::Certification::new(),
-            #[cfg(feature = "certification")]
-            pending_cert_rx: None,
             #[cfg(feature = "multicast")]
             multicast: multicast::Multicast::new(),
+            #[cfg(any(feature = "certification", feature = "multicast"))]
+            scheduler: scheduler::Scheduler::new(),
         }
     }
 
@@ -171,14 +245,30 @@ impl Mac {
         rng: &mut RNG,
         credentials: NetworkCredentials,
         buf: &mut RadioBuffer<N>,
-    ) -> (radio::TxConfig, RxWindows, u16) {
+    ) -> Result<(radio::TxConfig, RxWindows, u16)> {
         let mut otaa = otaa::Otaa::new(credentials);
-        let dev_nonce = otaa.prepare_buffer::<RNG, N>(rng, buf);
+        // With a persistent identity the DevNonce is the monotonic counter. The caller
+        // commits the increment to the store before transmitting.
+        let next_dev_nonce = match self.identity.as_mut() {
+            Some(id) if id.dev_nonce == u16::MAX => return Err(Error::DevNonceExhausted),
+            Some(id) => {
+                let n = id.dev_nonce;
+                id.dev_nonce += 1;
+                Some(n)
+            }
+            None => None,
+        };
+        let dev_nonce = otaa.prepare_buffer::<RNG, N>(rng, next_dev_nonce, buf);
+        // A Join-Request sent while still in the OTAA state retries the running cycle.
+        if !matches!(self.state, State::Otaa(_)) {
+            self.region.start_join_cycle();
+        }
         self.state = State::Otaa(otaa);
+        let join_datarate = self.region.get_join_datarate();
         let (mut tx_config, tx_channel) =
-            self.region.create_tx_config(rng, self.configuration.data_rate, &Frame::Join);
+            self.region.create_tx_config(rng, join_datarate, &Frame::Join);
         tx_config.adjust_power(self.board_eirp.max_power, self.board_eirp.antenna_gain);
-        (tx_config, self.rx_windows(&tx_channel), dev_nonce)
+        Ok((tx_config, self.rx_windows(&tx_channel), dev_nonce))
     }
 
     /// Join via ABP. This does not transmit a join request frame, but instead sets the session.
@@ -199,21 +289,116 @@ impl Mac {
         buf: &mut RadioBuffer<N>,
         send_data: &SendData<'_>,
     ) -> Result<(radio::TxConfig, RxWindows, FcntUp)> {
-        let fcnt = match &mut self.state {
+        let max_mac_payload_len =
+            self.region.get_max_payload_length(self.configuration.data_rate, false, false);
+        // A pending package answer is sent on this uplink, in the order of
+        // priority, replacing the application uplink:
+        // - certification on FPort 224
+        // - multicast setup on FPort 200 (default)
+        match self.take_pending_package_uplink() {
+            Some((fport, data)) => {
+                let answer = SendData { fport, data: data.as_ref(), confirmed: false };
+                let (fcnt, _) = self.prepare_frame::<N>(&answer, buf, max_mac_payload_len)?;
+                // The requested data is not sent.
+                self.payload_dropped = !send_data.data.is_empty();
+                let (tx_config, rx_windows) = self.tx_config_and_windows(rng);
+                Ok((tx_config, rx_windows, fcnt))
+            }
+            None => {
+                self.payload_dropped = false;
+                let (fcnt, payload_dropped) =
+                    self.prepare_frame::<N>(send_data, buf, max_mac_payload_len)?;
+                self.payload_dropped = payload_dropped;
+                let (tx_config, rx_windows) = self.tx_config_and_windows(rng);
+                Ok((tx_config, rx_windows, fcnt))
+            }
+        }
+    }
+
+    /// Take the pending package answer uplink, if any.
+    /// Certification (FPort 224) takes priority over multicast setup (FPort 200).
+    fn take_pending_package_uplink(&mut self) -> Option<(u8, heapless::Vec<u8, 256>)> {
+        #[cfg(feature = "certification")]
+        if let Some(data) = self.scheduler.take_due_certification() {
+            return Some((certification::CERTIFICATION_PORT, data));
+        }
+        #[cfg(feature = "multicast")]
+        if let Some(data) = self.scheduler.take_due_multicast_setup() {
+            return Some((self.multicast.remote_setup_port(), data));
+        }
+        None
+    }
+
+    /// Check whether a package answer is pending
+    pub(crate) fn has_pending_package_answer(&self) -> bool {
+        #[cfg(any(feature = "certification", feature = "multicast"))]
+        {
+            self.scheduler.has_pending_package_answer()
+        }
+        #[cfg(not(any(feature = "certification", feature = "multicast")))]
+        {
+            false
+        }
+    }
+
+    /// Whether a downlink confirmation staged in an RXC listen is pending.
+    /// This must be acknowledged right away, before the next regular uplink.
+    pub(crate) fn has_pending_immediate_ack(&self) -> bool {
+        matches!(&self.state,
+            State::Joined(session)
+                if session.uplink.confirms_downlink() && session.uplink.immediate_ack())
+    }
+
+    /// Prepare a data uplink frame for `send_data` into `buf`. Consumes the next
+    /// FCntUp and returns it with whether the application payload was dropped.
+    fn prepare_frame<const N: usize>(
+        &mut self,
+        send_data: &SendData<'_>,
+        buf: &mut RadioBuffer<N>,
+        max_mac_payload_len: u8,
+    ) -> Result<(FcntUp, bool)> {
+        match &mut self.state {
             State::Joined(session) => {
-                let fcnt =
-                    session.prepare_buffer::<N>(send_data, buf, &self.configuration, &self.region);
-                // Uplinks prepared here (data uplinks and certification answers)
-                // participate in NbTrans retransmission; multicast setup uplinks
-                // do not.
+                let fcnt = session.prepare_buffer::<N>(
+                    send_data,
+                    buf,
+                    &self.configuration,
+                    max_mac_payload_len,
+                )?;
+                let payload_dropped = session.take_payload_dropped();
+                // Data uplinks and package answers participate in NbTrans
+                // retransmission.
                 session.retransmissions = 1;
-                Ok(fcnt)
+                Ok((fcnt, payload_dropped))
             }
             State::Otaa(_) => Err(Error::NotJoined),
             State::Unjoined => Err(Error::NotJoined),
-        }?;
-        let (tx_config, rx_windows) = self.tx_config_and_windows(rng);
-        Ok((tx_config, rx_windows, fcnt))
+        }
+    }
+
+    /// Whether the last prepared uplink dropped non-empty application data.
+    pub(crate) fn take_payload_dropped(&mut self) -> bool {
+        let dropped = self.payload_dropped;
+        self.payload_dropped = false;
+        dropped
+    }
+
+    /// The GPS time provided in the last `DeviceTimeAns` downlink MAC command,
+    /// if any. Clears the stored value.
+    pub(crate) fn take_device_time(&mut self) -> Option<DeviceTime> {
+        match &mut self.state {
+            State::Joined(session) => session.take_device_time(),
+            State::Otaa(_) | State::Unjoined => None,
+        }
+    }
+
+    /// The link check answer provided in the last `LinkCheckAns` downlink MAC
+    /// command, if any. Clears the stored value.
+    pub(crate) fn take_link_check_answer(&mut self) -> Option<LinkCheckAnswer> {
+        match &mut self.state {
+            State::Joined(session) => session.take_link_check_answer(),
+            State::Otaa(_) | State::Unjoined => None,
+        }
     }
 
     /// Prepare the radio configuration and RX windows for a NbTrans
@@ -243,67 +428,50 @@ impl Mac {
         (tx_config, self.rx_windows(&tx_channel))
     }
 
+    /// Set the data rate used for data uplinks, after validating it.
+    pub(crate) fn set_datarate(
+        &mut self,
+        datarate: DR,
+    ) -> core::result::Result<(), SetDatarateError> {
+        if self.configuration.adr_enabled {
+            return Err(SetDatarateError::AdrEnabled);
+        }
+        let supported = self.region.certified_datarates(self.modulation_support, false)
+            & (1u16 << datarate as u8)
+            != 0;
+        if !supported {
+            return Err(SetDatarateError::UnsupportedDataRate);
+        }
+        let channel_mask = self.region.channel_mask_get();
+        if !self.region.channel_mask_validate(&channel_mask, Some(datarate)) {
+            return Err(SetDatarateError::NoEnabledChannel);
+        }
+        self.configuration.data_rate = datarate;
+        self.configuration.data_rate_override = Some(datarate);
+        Ok(())
+    }
+
     pub(crate) fn add_uplink<M: SerializableMacCommand>(&mut self, cmd: M) -> Result<()> {
-        let _fcnt = match &mut self.state {
+        match &mut self.state {
             State::Joined(session) => {
                 session.uplink.add_mac_command(cmd);
                 Ok(())
             }
             State::Otaa(_) => Err(Error::NotJoined),
             State::Unjoined => Err(Error::NotJoined),
-        };
-        Ok(())
+        }
     }
 
-    #[cfg(feature = "multicast")]
-    pub(crate) fn multicast_setup_send<RNG: RngCore, const N: usize>(
-        &mut self,
-        rng: &mut RNG,
-        buf: &mut RadioBuffer<N>,
-    ) -> Result<(radio::TxConfig, FcntUp)> {
-        self.multicast.setup_send::<N>(&mut self.state, buf, &self.configuration, &self.region).map(
-            |fcnt_up| {
-                // No RX windows follow this uplink; the caller re-arms the RXC window.
-                let (mut tx_config, _) =
-                    self.region.create_tx_config(rng, self.configuration.data_rate, &Frame::Data);
-                tx_config.adjust_power(
-                    self.configuration.tx_power.unwrap_or(self.board_eirp.max_power),
-                    self.board_eirp.antenna_gain,
-                );
-                (tx_config, fcnt_up)
-            },
-        )
-    }
-
-    /// Prepare the pending certification uplink for transmission. A certification answer is a
-    /// regular Class A uplink, so it is prepared exactly like a data uplink: NbTrans
-    /// retransmission is armed and the RX windows are derived from the selected channel.
-    /// Returns the TX configuration, the RX windows and the frame counter of the answer.
+    /// Send the pending certification uplink on this uplink (no requested data).
     #[cfg(feature = "certification")]
     pub(crate) fn certification_setup_send<RNG: RngCore, const N: usize>(
         &mut self,
         rng: &mut RNG,
         buf: &mut RadioBuffer<N>,
     ) -> Result<(radio::TxConfig, RxWindows, FcntUp)> {
-        let data = self.certification.take_pending_uplink().unwrap();
-        let send_data =
-            SendData { fport: certification::CERTIFICATION_PORT, data: &data, confirmed: false };
-        self.send::<RNG, N>(rng, buf, &send_data)
-    }
-
-    /// Stash the actual TX duration and RX windows of the transmitted
-    /// certification answer; see [`take_pending_cert_rx`](Self::take_pending_cert_rx).
-    #[cfg(feature = "certification")]
-    pub(crate) fn set_pending_cert_rx(&mut self, tx_duration_ms: u32, rx_windows: RxWindows) {
-        self.pending_cert_rx = Some((tx_duration_ms, rx_windows));
-    }
-
-    /// Take the TX duration and RX windows stashed by
-    /// [`set_pending_cert_rx`](Self::set_pending_cert_rx). Only valid immediately
-    /// after an `UplinkPrepared` response.
-    #[cfg(feature = "certification")]
-    pub(crate) fn take_pending_cert_rx(&mut self) -> (u32, RxWindows) {
-        self.pending_cert_rx.take().unwrap()
+        // No requested data: the pending package answer is sent instead.
+        let empty = SendData { fport: 0, data: &[], confirmed: false };
+        self.send::<RNG, N>(rng, buf, &empty)
     }
 
     pub(crate) fn get_rx_delay(&self, frame: &Frame, window: &Window) -> u32 {
@@ -331,8 +499,9 @@ impl Mac {
         dl: &mut Vec<Downlink, D>,
         snr: i8,
         rf_config: &RfConfig,
+        handler: &impl DeviceHandler,
     ) -> Response {
-        match &mut self.state {
+        let response = match &mut self.state {
             State::Joined(session) => session.handle_rx::<N, D>(
                 &mut self.region,
                 &mut self.configuration,
@@ -340,16 +509,24 @@ impl Mac {
                 &mut self.certification,
                 #[cfg(feature = "multicast")]
                 &mut self.multicast,
+                #[cfg(any(feature = "certification", feature = "multicast"))]
+                &mut self.scheduler,
                 buf,
                 dl,
                 rf_config.max_payload_len,
                 snr,
                 false,
+                handler,
+                self.modulation_support,
             ),
             State::Otaa(otaa) => {
-                if let Some(session) =
-                    otaa.handle_rx::<N>(&mut self.region, &mut self.configuration, buf)
-                {
+                if let Some(session) = otaa.handle_rx::<N>(
+                    &mut self.region,
+                    &mut self.configuration,
+                    self.identity.as_mut(),
+                    buf,
+                    self.modulation_support,
+                ) {
                     self.state = State::Joined(session);
                     Response::JoinSuccess
                 } else {
@@ -357,7 +534,62 @@ impl Mac {
                 }
             }
             State::Unjoined => Response::NoUpdate,
+        };
+        #[cfg(feature = "certification")]
+        let response = self.apply_device_event(response);
+        response
+    }
+
+    /// Stack side of the certification requests that outlive the session layer, run
+    /// before the event reaches the application. DutFPort224DisableReq closes the port
+    /// for good and then counts as a DutResetReq. The identity changed, and the caller
+    /// persists it before acting on the event.
+    #[cfg(feature = "certification")]
+    fn apply_device_event(&mut self, response: Response) -> Response {
+        match response {
+            Response::DeviceHandler(DeviceEvent::DisableFPort224) => {
+                self.disable_certification();
+                Response::DeviceHandler(DeviceEvent::ResetDevice)
+            }
+            response => response,
         }
+    }
+
+    /// Drop the running MAC state. With `keep_identity`, the durable join counters and
+    /// FPort 224 state are retained; otherwise the stack returns to the state it was
+    /// constructed in: the identity and the application's ADR choice are cleared, and
+    /// certification and multicast go back to their defaults.
+    #[cfg(feature = "certification")]
+    pub(crate) fn reset(&mut self, keep_identity: bool) {
+        self.state = State::Unjoined;
+        self.payload_dropped = false;
+        // Drop the pending package answers with the session.
+        self.scheduler.reset();
+        reset_network(&mut self.region, &mut self.configuration);
+        if !keep_identity {
+            self.configuration = Configuration::default_for_region(&self.region);
+            self.identity = None;
+            self.certification = certification::Certification::new();
+            #[cfg(feature = "multicast")]
+            {
+                self.multicast = multicast::Multicast::new();
+            }
+        }
+    }
+
+    /// Close FPort 224 for good: certification downlinks become ordinary application
+    /// data. Recorded in the identity so a store keeps it across reboots.
+    #[cfg(feature = "certification")]
+    pub(crate) fn disable_certification(&mut self) {
+        self.certification.set_port_disabled(true);
+        if let Some(identity) = self.identity.as_mut() {
+            identity.fport224_disabled = true;
+        }
+    }
+
+    #[cfg(feature = "certification")]
+    pub(crate) fn certification_enabled(&self) -> bool {
+        !self.certification.port_disabled()
     }
 
     /// Handles a received RF frame during RXC window. Returns None if unparseable, fails decryption,
@@ -370,31 +602,41 @@ impl Mac {
         dl: &mut Vec<Downlink, D>,
         snr: i8,
         rf_config: &RfConfig,
+        handler: &impl DeviceHandler,
     ) -> Result<Response> {
-        match &mut self.state {
-            State::Joined(session) => Ok(session.handle_rx::<N, D>(
+        let response = match &mut self.state {
+            State::Joined(session) => session.handle_rx::<N, D>(
                 &mut self.region,
                 &mut self.configuration,
                 #[cfg(feature = "certification")]
                 &mut self.certification,
                 #[cfg(feature = "multicast")]
                 &mut self.multicast,
+                #[cfg(any(feature = "certification", feature = "multicast"))]
+                &mut self.scheduler,
                 buf,
                 dl,
                 rf_config.max_payload_len,
                 snr,
                 true,
-            )),
-            State::Otaa(_) => Err(Error::NotJoined),
-            State::Unjoined => Err(Error::NotJoined),
-        }
+                handler,
+                self.modulation_support,
+            ),
+            State::Otaa(_) => return Err(Error::NotJoined),
+            State::Unjoined => return Err(Error::NotJoined),
+        };
+        #[cfg(feature = "certification")]
+        let response = self.apply_device_event(response);
+        Ok(response)
     }
 
     pub(crate) fn rx2_complete(&mut self) -> Response {
         match &mut self.state {
-            State::Joined(session) => {
-                session.rx2_complete(&mut self.configuration, &mut self.region)
-            }
+            State::Joined(session) => session.rx2_complete(
+                &mut self.configuration,
+                &mut self.region,
+                self.modulation_support,
+            ),
             State::Otaa(otaa) => otaa.rx2_complete(),
             State::Unjoined => Response::NoUpdate,
         }
@@ -436,6 +678,19 @@ impl Mac {
         }
     }
 
+    pub(crate) fn set_identity(&mut self, identity: PersistentIdentity) {
+        #[cfg(feature = "certification")]
+        {
+            self.certification.set_port_disabled(identity.fport224_disabled);
+            self.certification.set_lorawan_version(certification::LORAWAN_VERSION_1_0_4);
+        }
+        self.identity = Some(identity);
+    }
+
+    pub(crate) fn identity(&self) -> Option<&PersistentIdentity> {
+        self.identity.as_ref()
+    }
+
     /// Build the RfConfig for a window given its frequency and datarate, handling possibly
     /// unsupported datarates by falling back to the RX2 datarate.
     fn build_rf_config(&self, frequency: u32, dr: DR, tx_dr: DR, window: &Window) -> RfConfig {
@@ -455,11 +710,7 @@ impl Mac {
 
         RfConfig {
             frequency,
-            bb: BaseBandModulationParams::new(
-                datarate.spreading_factor,
-                datarate.bandwidth,
-                self.region.get_coding_rate(),
-            ),
+            modulation: datarate.modulation,
             max_payload_len: datarate.max_mac_payload_size,
         }
     }
@@ -496,6 +747,28 @@ impl Mac {
     }
 }
 
+/// GPS time provided by the network in a `DeviceTimeAns` downlink MAC
+/// command, as the raw payload values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+pub struct DeviceTime {
+    /// Seconds since the GPS epoch (1980-01-06 00:00:00 UTC).
+    pub seconds: u32,
+    /// Fractional second in 1/256 s increments.
+    pub fraction: u8,
+}
+
+/// Link check answer provided by the network in a `LinkCheckAns` downlink MAC
+/// command, as the raw payload values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+pub struct LinkCheckAnswer {
+    /// Link margin in dB of the last successfully received `LinkCheckReq`.
+    pub margin: u8,
+    /// Number of gateways that received the last `LinkCheckReq`.
+    pub gateway_count: u8,
+}
+
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 #[derive(Debug)]
 pub(crate) enum Response {
@@ -513,8 +786,11 @@ pub(crate) enum Response {
     /// (confirmed frame).
     RetransmitConfirmed,
     LinkCheckReq,
+    DeviceTimeReq,
+    /// A certification command prepared an answer and it'll be sent
+    /// on next regular uplink (which throws away application data).
     #[cfg(feature = "certification")]
-    UplinkPrepared,
+    UplinkStaged,
     #[cfg(feature = "certification")]
     DeviceHandler(DeviceEvent),
     #[cfg(feature = "multicast")]
@@ -526,8 +802,14 @@ pub(crate) enum Response {
 #[cfg(feature = "certification")]
 pub(crate) enum DeviceEvent {
     ResetDevice,
+    /// Drop the current session, forcing an OTAA device to rejoin the network.
     ResetMac,
-    TxPeriodicityChange { periodicity: Option<u16> },
+    TxPeriodicityChange {
+        periodicity: Option<u16>,
+    },
+    /// DutFPort224DisableReq, seen by the session layer only; the MAC closes the port
+    /// and reports it as `ResetDevice`.
+    DisableFPort224,
 }
 
 impl From<Response> for nb_device::Response {
@@ -544,8 +826,9 @@ impl From<Response> for nb_device::Response {
             Response::Retransmit => unimplemented!(),
             Response::RetransmitConfirmed => unimplemented!(),
             Response::LinkCheckReq => unimplemented!(),
+            Response::DeviceTimeReq => unimplemented!(),
             #[cfg(feature = "certification")]
-            Response::UplinkPrepared => unimplemented!(),
+            Response::UplinkStaged => unimplemented!(),
             #[cfg(feature = "certification")]
             Response::DeviceHandler(_) => unimplemented!(),
             #[cfg(feature = "multicast")]

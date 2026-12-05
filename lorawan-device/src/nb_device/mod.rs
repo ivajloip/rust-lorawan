@@ -14,12 +14,15 @@ mod test;
 
 type TimestampMs = u32;
 
-pub struct Device<R, RNG, const N: usize, const D: usize = 1>
+pub struct Device<R, RNG, const N: usize, const D: usize = 1, H = ()>
 where
     R: PhyRxTx + Timings,
     RNG: RngCore,
 {
     state: State,
+    /// Whether the last prepared uplink dropped non-empty application data.
+    payload_dropped: bool,
+    handler: H,
     shared: Shared<R, RNG, N, D>,
 }
 
@@ -29,14 +32,33 @@ where
     RNG: RngCore,
 {
     pub fn new(region: region::Configuration, radio: R, rng: RNG) -> Device<R, RNG, N, D> {
+        Self::new_with_handler((), region, radio, rng)
+    }
+}
+
+impl<R, RNG, const N: usize, const D: usize, H> Device<R, RNG, N, D, H>
+where
+    R: PhyRxTx + Timings,
+    RNG: RngCore,
+    H: DeviceHandler,
+{
+    pub fn new_with_handler(
+        handler: H,
+        region: region::Configuration,
+        radio: R,
+        rng: RNG,
+    ) -> Device<R, RNG, N, D, H> {
+        let modulation_support = radio.modulation_support();
         Device {
             state: State::default(),
+            payload_dropped: false,
+            handler,
             shared: Shared {
                 radio,
                 rng,
                 tx_buffer: RadioBuffer::new(),
                 retransmit_buffer: RadioBuffer::new(),
-                mac: Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN),
+                mac: Mac::new(region, R::MAX_RADIO_POWER, R::ANTENNA_GAIN, modulation_support),
                 downlink: Vec::new(),
             },
         }
@@ -62,8 +84,16 @@ where
         self.shared.mac.configuration.data_rate
     }
 
-    pub fn set_datarate(&mut self, datarate: region::DR) {
-        self.shared.mac.configuration.data_rate = datarate
+    /// Set the data rate being used by this device. This overrides the region default.
+    ///
+    /// ADR has to be disabled first, see [`set_adr`](Self::set_adr). The data rate
+    /// is then kept across joins, limited to what the default channels support.
+    pub fn set_datarate(
+        &mut self,
+        datarate: region::DR,
+    ) -> core::result::Result<(), SetDatarateError> {
+        // TODO: Check whether radio supports selected datarate
+        self.shared.mac.set_datarate(datarate)
     }
 
     /// Whether Adaptive Data Rate (ADR) is enabled.
@@ -72,8 +102,11 @@ where
     }
 
     /// Enable or disable Adaptive Data Rate (ADR). Enabled by default.
+    ///
+    /// Enabling it again hands the data rate back to the network and forgets
+    /// one set with [`set_datarate`](Self::set_datarate).
     pub fn set_adr(&mut self, enabled: bool) {
-        self.shared.mac.configuration.adr_enabled = enabled;
+        self.shared.mac.configuration.set_adr(enabled);
         if !enabled && let Some(session) = self.shared.mac.get_session_mut() {
             session.adr_ack_cnt = 0;
         }
@@ -91,6 +124,11 @@ where
     /// After the last confirmed attempt, the stack waits `RETRANSMIT_TIMEOUT`
     /// before reporting `Response::NoAck`. The next uplink can start as soon as
     /// `send` returns `NoAck`.
+    ///
+    /// If pending MAC answers do not fit in FOpts, they are sent automatically in
+    /// FPort 0 and the application payload is dropped. Call
+    /// [`take_payload_dropped`](Self::take_payload_dropped) after `send` to check
+    /// whether non-empty application data was dropped.
     pub fn send(&mut self, data: &[u8], fport: u8, confirmed: bool) -> Result<Response, Error<R>> {
         self.handle_event(Event::SendDataRequest(SendData { data, fport, confirmed }))
     }
@@ -115,17 +153,66 @@ where
         self.shared.downlink.pop()
     }
 
+    /// Return whether the last prepared uplink dropped non-empty application
+    /// data, and clear the status.
+    ///
+    /// Application data is dropped when pending MAC answers do not fit in FOpts
+    /// and are sent automatically in FPort 0 instead.
+    pub fn take_payload_dropped(&mut self) -> bool {
+        let dropped = self.payload_dropped;
+        self.payload_dropped = false;
+        dropped
+    }
+
+    /// The GPS time provided by the network in the last `DeviceTimeAns`
+    /// downlink MAC command, if any. Clears the stored value.
+    pub fn take_device_time(&mut self) -> Option<mac::DeviceTime> {
+        self.shared.mac.take_device_time()
+    }
+
+    /// Ask the network to provide its GPS time.
+    ///
+    /// Queues a `DeviceTimeReq` uplink MAC command, which is transmitted in the next
+    /// uplink's FOpts.
+    /// Networks response can be retrieved via [`take_device_time`](Self::take_device_time).
+    pub fn request_device_time(&mut self) -> Result<(), Error<R>> {
+        self.shared.mac.add_uplink(lorawan::maccommandcreator::DeviceTimeReqCreator::new())?;
+        Ok(())
+    }
+
+    /// The link check answer provided by the network in the last
+    /// `LinkCheckAns` downlink MAC command, if any. Clears the stored value.
+    pub fn take_link_check_answer(&mut self) -> Option<mac::LinkCheckAnswer> {
+        self.shared.mac.take_link_check_answer()
+    }
+
+    /// Ask the network to check the link.
+    ///
+    /// Queues a `LinkCheckReq` uplink MAC command, which is transmitted in the
+    /// next uplink's FOpts.
+    /// Network's response can be retrieved via
+    /// [`take_link_check_answer`](Self::take_link_check_answer).
+    pub fn request_link_check(&mut self) -> Result<(), Error<R>> {
+        self.shared.mac.add_uplink(lorawan::maccommandcreator::LinkCheckReqCreator::new())?;
+        Ok(())
+    }
+
     pub fn handle_event(&mut self, event: Event<'_, R>) -> Result<Response, Error<R>> {
-        let (new_state, result) = self.state.handle_event::<R, RNG, N, D>(
+        let send_request = matches!(&event, Event::SendDataRequest(_));
+        let (new_state, result) = self.state.handle_event::<R, RNG, N, D, H>(
             &mut self.shared.mac,
             &mut self.shared.radio,
             &mut self.shared.rng,
             &mut self.shared.tx_buffer,
             &mut self.shared.retransmit_buffer,
             &mut self.shared.downlink,
+            &mut self.handler,
             event,
         );
         self.state = new_state;
+        if send_request {
+            self.payload_dropped = self.shared.mac.take_payload_dropped();
+        }
         result
     }
 }

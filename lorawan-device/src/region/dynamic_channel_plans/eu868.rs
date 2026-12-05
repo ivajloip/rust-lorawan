@@ -4,8 +4,6 @@
 /// 1. DR0 to DR5 (minimum set supported for certification)
 /// 2. DR0 to DR7
 /// 3. DR0 to DR11 (all data rates implemented)
-///
-/// Current status: DR0..DR5 (minimum set is supported)
 use super::*;
 
 const MAX_EIRP: u8 = 16;
@@ -26,12 +24,22 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
     }
 }
 
+/// EU868 data rate options (RP002-1.0.3):
+/// - DR0-DR5 (minimum)
+/// - DR0-DR7
+/// - DR0-DR11 (all)
+pub(crate) const SUPPORTED_SETS: [u16; 3] = [0x003F, 0x00FF, 0x0FFF];
+
 impl ChannelRegion for EU868Region {
     const DEFAULT_RX2_FREQ: u32 = 869_525_000;
     const MAX_RX1_DR_OFFSET: u8 = 5;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn supported_sets() -> &'static [u16] {
+        &SUPPORTED_SETS
     }
 
     fn tx_power_adjust(pw: u8) -> Option<u8> {
@@ -73,67 +81,29 @@ use super::{Bandwidth, Datarate, SpreadingFactor};
 
 pub(crate) const DATARATES: [Option<Datarate>; NUM_DATARATES as usize] = [
     // DR0
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_12,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 59,
-        max_mac_payload_size_with_dwell_time: 59,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_12, Bandwidth::_125KHz, 59, 59)),
     // DR1
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_11,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 59,
-        max_mac_payload_size_with_dwell_time: 59,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_11, Bandwidth::_125KHz, 59, 59)),
     // DR2
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_10,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 59,
-        max_mac_payload_size_with_dwell_time: 59,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_10, Bandwidth::_125KHz, 59, 59)),
     // DR3
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_9,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 123,
-        max_mac_payload_size_with_dwell_time: 123,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_9, Bandwidth::_125KHz, 123, 123)),
     // DR4
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_8,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 250,
-        max_mac_payload_size_with_dwell_time: 250,
-    }),
+    Some(Datarate::lora(SpreadingFactor::_8, Bandwidth::_125KHz, 250, 250)),
     // DR5
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_7,
-        bandwidth: Bandwidth::_125KHz,
-        max_mac_payload_size: 250,
-        max_mac_payload_size_with_dwell_time: 250,
-    }),
-    None,
-    /*
-    // TODO: DR6: Can be enabled once DR7 is implemented
-    Some(Datarate {
-        spreading_factor: SpreadingFactor::_7,
-        bandwidth: Bandwidth::_250KHz,
-        max_mac_payload_size: 250,
-        max_mac_payload_size_with_dwell_time: 250,
-    }),
-    */
-    // TODO: DR7: FSK: 50 kbps
-    None,
-    // TODO: DR8: LR-FHSS CR1/3: 137 kHz BW
-    None,
-    // TODO: DR9: LR-FHSS CR2/3: 137 kHz BW
-    None,
-    // TODO: DR10: LR-FHSS CR1/3: 336 kHz BW
-    None,
-    // TODO: DR11: LR-FHSS CR2/3: 336 kHz BW
-    None,
+    Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_125KHz, 250, 250)),
+    // DR6
+    Some(Datarate::lora(SpreadingFactor::_7, Bandwidth::_250KHz, 250, 250)),
+    // DR7: FSK 50 kbps
+    Some(Datarate::fsk(250)),
+    // DR8: LR-FHSS CR1/3, 137 kHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_1_3, 58)),
+    // DR9: LR-FHSS CR2/3, 137 kHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_2_3, 123)),
+    // DR10: LR-FHSS CR1/3, 336 kHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_1_3, 58)),
+    // DR11: LR-FHSS CR2/3, 336 kHz BW
+    Some(Datarate::lr_fhss(LrFhssCodingRate::_2_3, 123)),
     // DR12..DR14: RFU
     None,
     None,

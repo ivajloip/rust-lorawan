@@ -1,5 +1,8 @@
 //! LoRaWAN device region definitions (eg: EU868, US915, etc).
-use lora_modulation::{Bandwidth, BaseBandModulationParams, CodingRate, SpreadingFactor};
+use crate::radio::ModulationSupport;
+use lora_modulation::{
+    Bandwidth, BaseBandModulationParams, CodingRate, LrFhssCodingRate, Modulation, SpreadingFactor,
+};
 use lorawan::{
     parser::CfList,
     types::{ChannelMask, DataRateRange},
@@ -12,6 +15,40 @@ pub(crate) use crate::radio::*;
 use constants::*;
 // For backward compatibility
 pub use lorawan::types::DR;
+
+/// Pseudo-random channel selection that covers every eligible channel once
+/// before reusing one.
+#[derive(Clone, Default)]
+pub(crate) struct ChannelSelector {
+    used: u128,
+}
+
+impl ChannelSelector {
+    /// Select a channel from `eligible`. The cycle restarts only after every
+    /// channel in the current eligible set has been used.
+    // TODO: Duty-cycle restrictions
+    pub(crate) fn select<RNG: RngCore>(&mut self, rng: &mut RNG, eligible: u128) -> Option<usize> {
+        if eligible == 0 {
+            return None;
+        }
+
+        let mut available = eligible & !self.used;
+        if available == 0 {
+            self.used &= !eligible;
+            available = eligible;
+        }
+
+        let mut pick = (rng.next_u32() as usize) % available.count_ones() as usize;
+        let mut remaining = available;
+        while pick > 0 {
+            remaining &= remaining - 1;
+            pick -= 1;
+        }
+        let index = remaining.trailing_zeros() as usize;
+        self.used |= 1u128 << index;
+        Some(index)
+    }
+}
 
 #[cfg(not(any(
     feature = "region-as923-1",
@@ -69,6 +106,64 @@ pub(crate) trait ChannelRegion {
     const DEFAULT_RX2_FREQ: u32;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize];
+
+    /// The sets of datarates an end-device may implement, with minimum
+    /// certification set first. Bit *n* of a set is DR*n*.
+    fn supported_sets() -> &'static [u16];
+
+    /// Bit *n* is DR*n*: the datarates the region defines and whose
+    /// modulation the given support covers (`rx` for receive).
+    fn effective_datarates(support: ModulationSupport, rx: bool) -> u16 {
+        Self::datarates()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, dr)| {
+                dr.as_ref()
+                    .filter(|dr| {
+                        if rx {
+                            support.supports_rx(dr.modulation)
+                        } else {
+                            support.supports(dr.modulation)
+                        }
+                    })
+                    .map(|_| 1u16 << i)
+            })
+            .sum()
+    }
+
+    /// Which of the region's supported sets the given radio support
+    /// satisfies. Returns a mask: bit *i* is set when every DR of set
+    /// *i* is defined in the region table and its modulation is in the
+    /// support set.
+    fn satisfied_sets(support: ModulationSupport) -> u8 {
+        let effective = Self::effective_datarates(support, false);
+        let mut out: u8 = 0;
+        for (i, set) in Self::supported_sets().iter().enumerate() {
+            if set & !effective == 0 {
+                out |= 1 << i;
+            }
+        }
+        out
+    }
+
+    /// The datarates the device is certified for with the given radio
+    /// support: bit *n* is DR*n*. A datarate the radio can do but that
+    /// lies above the highest satisfied set is not usable.
+    ///
+    /// With `rx` the receive capability is used: LR-FHSS is uplink-only,
+    /// so it is never receivable.
+    fn certified_datarates(support: ModulationSupport, rx: bool) -> u16 {
+        let effective = Self::effective_datarates(support, rx);
+        // The sets are nested, so the union of the satisfied sets is the
+        // highest one: the device's certified datarate set.
+        let mut out: u16 = 0;
+        for set in Self::supported_sets() {
+            if set & !effective == 0 {
+                out |= set;
+            }
+        }
+        out
+    }
 
     fn get_max_payload_length(datarate: DR, repeater_compatible: bool, dwell_time: bool) -> u8 {
         let Some(Some(dr)) = Self::datarates().get(datarate as usize) else {
@@ -204,14 +299,47 @@ impl State {
     }
 }
 
-/// This datarate type is used internally for defining [`Bandwidth`]/[`SpreadingFactor`] per
+/// This datarate type is used internally for defining the modulation and payload limits per
 /// region.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Datarate {
-    pub(crate) bandwidth: Bandwidth,
-    pub(crate) spreading_factor: SpreadingFactor,
+    pub(crate) modulation: Modulation,
     pub(crate) max_mac_payload_size: u8,
     max_mac_payload_size_with_dwell_time: u8,
+}
+
+impl Datarate {
+    /// LoRa datarate. All LoRaWAN LoRa datarates use 4/5 coding rate.
+    pub(crate) const fn lora(
+        sf: SpreadingFactor,
+        bw: Bandwidth,
+        max_mac_payload_size: u8,
+        max_mac_payload_size_with_dwell_time: u8,
+    ) -> Self {
+        Self {
+            modulation: Modulation::LoRa(BaseBandModulationParams::new(sf, bw, CodingRate::_4_5)),
+            max_mac_payload_size,
+            max_mac_payload_size_with_dwell_time,
+        }
+    }
+
+    /// FSK datarate. LoRaWAN uses single fixed FSK profile.
+    pub(crate) const fn fsk(max_mac_payload_size: u8) -> Self {
+        Self {
+            modulation: Modulation::Fsk,
+            max_mac_payload_size,
+            max_mac_payload_size_with_dwell_time: max_mac_payload_size,
+        }
+    }
+
+    /// LR-FHSS datarate
+    pub(crate) const fn lr_fhss(coding_rate: LrFhssCodingRate, max_mac_payload_size: u8) -> Self {
+        Self {
+            modulation: Modulation::LrFhss(coding_rate),
+            max_mac_payload_size,
+            max_mac_payload_size_with_dwell_time: max_mac_payload_size,
+        }
+    }
 }
 
 /// The result of TX channel selection. Carries the DR actually used for the uplink (which may
@@ -413,11 +541,7 @@ impl Configuration {
             pw: self.check_tx_power(0).unwrap().unwrap() as i8,
             rf: RfConfig {
                 frequency: tx_channel.frequency,
-                bb: BaseBandModulationParams::new(
-                    tx_channel.datarate.spreading_factor,
-                    tx_channel.datarate.bandwidth,
-                    self.get_coding_rate(),
-                ),
+                modulation: tx_channel.datarate.modulation,
                 max_payload_len: tx_channel.datarate.max_mac_payload_size,
             },
         };
@@ -426,6 +550,28 @@ impl Configuration {
 
     pub(crate) fn get_datarate(&self, dr: u8) -> Option<&Datarate> {
         region_dispatch!(self, get_datarate, dr)
+    }
+
+    /// The datarates the device is certified for with the given radio
+    /// support: bit *n* of the result is DR*n* (`rx` for receive). A
+    /// datarate the radio can do but that lies above the highest satisfied
+    /// set is not usable, so this is the set the application may actually
+    /// use.
+    pub fn certified_datarates(&self, support: ModulationSupport, rx: bool) -> u16 {
+        region_static_dispatch!(self, certified_datarates, support, rx)
+    }
+
+    /// The sets of datarates an end-device in this region may implement,
+    /// minimum certification set first. Bit *n* of a set is DR*n*
+    pub fn supported_sets(&self) -> &'static [u16] {
+        region_static_dispatch!(self, supported_sets)
+    }
+
+    /// Which of the region's supported sets the given radio support
+    /// satisfies: bit *i* is set when every DR of set *i* is defined in
+    /// the region table and its modulation is in the support set.
+    pub fn satisfied_sets(&self, support: ModulationSupport) -> u8 {
+        region_static_dispatch!(self, satisfied_sets, support)
     }
 
     pub(crate) fn check_tx_power(&self, tx_power: u8) -> Option<Option<u8>> {
@@ -439,6 +585,15 @@ impl Configuration {
         frame: &Frame,
     ) -> TxChannel {
         mut_region_dispatch!(self, select_tx_channel, rng, datarate, frame)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        mut_region_dispatch!(self, reset)
+    }
+
+    /// To be called before the first Join-Request of a join cycle.
+    pub(crate) fn start_join_cycle(&mut self) {
+        mut_region_dispatch!(self, start_join_cycle)
     }
 
     pub(crate) fn process_join_accept(&mut self, c_f_list: Option<&CfList>) {
@@ -470,6 +625,36 @@ impl Configuration {
         region_dispatch!(self, channel_mask_validate, channel_mask, dr)
     }
 
+    /// Validate a `LinkADRReq` channel mask.
+    ///
+    /// ChannelMaskACK is data-rate dependent for fixed channel plans, where
+    /// the mask selects the 125/500 kHz channel set, but independent for
+    /// dynamic plans.
+    pub(crate) fn channel_mask_validate_for_link_adr(
+        &self,
+        channel_mask: &ChannelMask<9>,
+        dr: Option<DR>,
+    ) -> bool {
+        if self.has_fixed_channel_plan() {
+            self.channel_mask_validate(channel_mask, dr)
+        } else {
+            self.channel_mask_validate(channel_mask, None)
+        }
+    }
+
+    /// Return the highest data rate at or below `max` that is supported by
+    /// at least one channel enabled in `channel_mask`.
+    pub(crate) fn highest_supported_datarate(
+        &self,
+        channel_mask: &ChannelMask<9>,
+        max: DR,
+    ) -> Option<DR> {
+        (0..=max as u8)
+            .rev()
+            .map(DR::from)
+            .find(|dr| self.channel_mask_validate(channel_mask, Some(*dr)))
+    }
+
     pub(crate) fn enable_default_channels(&mut self) {
         mut_region_dispatch!(self, enable_default_channels)
     }
@@ -486,8 +671,8 @@ impl Configuration {
         region_dispatch!(self, get_default_datarate)
     }
 
-    pub(crate) fn get_coding_rate(&self) -> CodingRate {
-        region_dispatch!(self, get_coding_rate)
+    pub(crate) fn get_join_datarate(&self) -> DR {
+        region_dispatch!(self, get_join_datarate)
     }
 
     pub(crate) fn frequency_valid(&self, f: u32) -> bool {
@@ -512,8 +697,9 @@ impl Configuration {
         index: u8,
         freq: u32,
         data_rates: Option<DataRateRange>,
+        support: ModulationSupport,
     ) -> (bool, bool) {
-        mut_region_dispatch!(self, handle_new_channel, index, freq, data_rates)
+        mut_region_dispatch!(self, handle_new_channel, index, freq, data_rates, support)
     }
 
     pub(crate) fn rx1_dr_offset_validate(&self, value: u8) -> Option<u8> {
@@ -555,6 +741,12 @@ from_region!(US915);
 pub(crate) trait RegionHandler {
     fn process_join_accept(&mut self, c_f_list: Option<&CfList>);
 
+    /// Restore the region to its power-on channel configuration.
+    fn reset(&mut self);
+
+    /// To be called before the first Join-Request of a join cycle.
+    fn start_join_cycle(&mut self) {}
+
     fn channel_mask_get(&self) -> ChannelMask<9>;
     fn channel_mask_set(&mut self, channel_mask: ChannelMask<9>);
 
@@ -579,12 +771,17 @@ pub(crate) trait RegionHandler {
         index: u8,
         freq: u32,
         data_rates: Option<DataRateRange>,
+        support: ModulationSupport,
     ) -> (bool, bool);
 
     fn get_datarate(&self, dr: u8) -> Option<&Datarate>;
 
     fn get_default_datarate(&self) -> DR {
         DR::_0
+    }
+
+    fn get_join_datarate(&self) -> DR {
+        self.get_default_datarate()
     }
 
     fn select_tx_channel<RNG: RngCore>(
@@ -596,10 +793,6 @@ pub(crate) trait RegionHandler {
 
     fn get_rx_datarate(&self, datarate: DR, rx1_dr_offset: u8, window: &Window) -> DR;
     fn get_rx2_frequency(&self) -> u32;
-    fn get_coding_rate(&self) -> CodingRate {
-        DEFAULT_CODING_RATE
-    }
-
     fn check_tx_power(&self, tx_power: u8) -> Option<u8>;
 
     fn frequency_valid(&self, freq: u32) -> bool;
@@ -614,6 +807,226 @@ pub(crate) trait RegionHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CyclingRng(u32);
+
+    impl RngCore for CyclingRng {
+        fn next_u32(&mut self) -> u32 {
+            let value = self.0 % 4;
+            self.0 += 1;
+            value
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.next_u32() as u64
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            for byte in dest {
+                *byte = self.next_u32() as u8;
+            }
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    struct ZeroRng;
+
+    impl RngCore for ZeroRng {
+        fn next_u32(&mut self) -> u32 {
+            0
+        }
+        fn next_u64(&mut self) -> u64 {
+            0
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.fill(0);
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn disjoint_eligible_sets_keep_independent_coverage() {
+        let mut selector = ChannelSelector::default();
+        let mut rng = ZeroRng;
+        let low = 0b1111;
+        let high = 0b1111_0000;
+
+        assert_eq!(selector.select(&mut rng, low), Some(0));
+        assert_eq!(selector.select(&mut rng, low), Some(1));
+        assert_eq!(selector.select(&mut rng, high), Some(4));
+        assert_eq!(
+            selector.select(&mut rng, low),
+            Some(2),
+            "channel 0 was reused before the low set completed"
+        );
+        assert_eq!(selector.select(&mut rng, high), Some(5));
+    }
+
+    #[test]
+    #[cfg(feature = "region-as923-1")]
+    fn as923_join_datarate_is_dr2() {
+        let r = Configuration::new(Region::AS923_1);
+        assert_eq!(r.get_join_datarate(), DR::_2);
+    }
+
+    // Data rate options, checked against the radio's modulation support:
+    // bit *i* of the result is set when every DR of supported set
+    // *i* is defined in the region table and supported by the radio.
+    #[test]
+    #[cfg(feature = "region-eu868")]
+    fn eu868_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::eu868::EU868Region;
+        // LoRa only: the minimum set only.
+        assert_eq!(EU868Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+        // LoRa + FSK (DR0-DR7): the first two sets.
+        assert_eq!(
+            EU868Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b011
+        );
+        // All modulations (DR0-DR11): every set.
+        assert_eq!(
+            EU868Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: true }),
+            0b111
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-in865")]
+    fn in865_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::in865::IN865Region;
+        // DR6 is RFU in the IN865 table: LoRa only covers the minimum set
+        // FSK adds the second option (DR0-DR5 + DR7).
+        assert_eq!(IN865Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+        assert_eq!(
+            IN865Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-us915")]
+    fn us915_satisfied_sets() {
+        use crate::region::fixed_channel_plans::us915::US915Region;
+        // DR7 is RFU in the US915 table:
+        // - LoRa only (DR0-DR4, DR8-DR13) covers the minimum set
+        // - the full option needs the LR-FHSS DR5/DR6
+        assert_eq!(US915Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+        assert_eq!(
+            US915Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b001
+        );
+        assert_eq!(
+            US915Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: true }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-au915")]
+    fn au915_satisfied_sets() {
+        use crate::region::fixed_channel_plans::au915::AU915Region;
+        // DR7 is a defined (FHSS) datarate in AU915:
+        // - LoRa only (DR0-DR6, DR8-DR13) covers the minimum set
+        // - the full option needs DR7
+        assert_eq!(AU915Region::satisfied_sets(ModulationSupport::LORA), 0b001);
+        assert_eq!(
+            AU915Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: true }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-eu433")]
+    fn eu433_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::eu433::EU433Region;
+        // DR7 is FSK: LoRa-only covers the minimum set, FSK adds the
+        // second option (DR0-DR7).
+        assert_eq!(EU433Region::satisfied_sets(ModulationSupport::LORA), 0b01);
+        assert_eq!(
+            EU433Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-as923-1")]
+    fn as923_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::as923::AS923Region;
+        // DR7 is FSK: LoRa-only covers the minimum set, FSK adds the
+        // second option (DR0-DR7).
+        assert_eq!(AS923Region::<923_200_000, 0>::satisfied_sets(ModulationSupport::LORA), 0b01);
+        assert_eq!(
+            AS923Region::<923_200_000, 0>::satisfied_sets(ModulationSupport {
+                fsk: true,
+                lr_fhss: false
+            }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-ru864")]
+    fn ru864_satisfied_sets() {
+        use crate::region::dynamic_channel_plans::ru864::RU864Region;
+        // DR7 is FSK: LoRa-only covers the minimum set, FSK adds the
+        // second option (DR0-DR7).
+        assert_eq!(RU864Region::satisfied_sets(ModulationSupport::LORA), 0b01);
+        assert_eq!(
+            RU864Region::satisfied_sets(ModulationSupport { fsk: true, lr_fhss: false }),
+            0b11
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "region-eu868")]
+    fn eu868_join_datarate_is_dr0() {
+        let r = Configuration::new(Region::EU868);
+        assert_eq!(r.get_join_datarate(), DR::_0);
+    }
+
+    #[test]
+    #[cfg(feature = "region-eu868")]
+    fn eu868_fsk_and_fhss_datarates() {
+        // DR7 is the FSK datarate
+        // DR8-DR11 are LR-FHSS
+        let r = Configuration::new(Region::EU868);
+        assert!(!fixed_channel_plans::is_wideband(r.get_datarate(6).unwrap()));
+        assert_eq!(r.get_datarate(7).unwrap().modulation, Modulation::Fsk);
+        assert!(!fixed_channel_plans::is_wideband(r.get_datarate(7).unwrap()));
+        assert_eq!(r.get_datarate(7).unwrap().max_mac_payload_size, 250);
+        assert_eq!(
+            r.get_datarate(8).unwrap().modulation,
+            Modulation::LrFhss(LrFhssCodingRate::_1_3)
+        );
+        assert!(fixed_channel_plans::is_wideband(r.get_datarate(8).unwrap()));
+        assert_eq!(r.get_datarate(9).unwrap().max_mac_payload_size, 123);
+        assert_eq!(
+            r.get_datarate(10).unwrap().modulation,
+            Modulation::LrFhss(LrFhssCodingRate::_1_3)
+        );
+        assert_eq!(r.get_datarate(11).unwrap().max_mac_payload_size, 123);
+        // DR12..DR14 are RFU.
+        assert!(r.get_datarate(12).is_none());
+    }
+
+    // RP002-1.0.3 Table 97: without a repeater DR7 (FSK) carries 250 bytes,
+    // like DR4 and DR5; with one it is limited to 230.
+    #[test]
+    #[cfg(feature = "region-in865")]
+    fn in865_fsk_max_payload_length() {
+        let r = Configuration::new(Region::IN865);
+        assert_eq!(r.get_datarate(7).unwrap().modulation, Modulation::Fsk);
+        assert_eq!(r.get_max_payload_length(DR::_7, false, false), 250);
+        assert_eq!(r.get_max_payload_length(DR::_7, true, false), 230);
+        assert_eq!(
+            r.get_max_payload_length(DR::_7, false, false),
+            r.get_max_payload_length(DR::_5, false, false)
+        );
+    }
 
     #[test]
     #[cfg(feature = "region-as923-1")]
@@ -813,6 +1226,32 @@ mod tests {
         for ch in 0..72 {
             assert_eq!(with_rfu.is_enabled(ch).unwrap(), without_rfu.is_enabled(ch).unwrap());
         }
+    }
+
+    #[test]
+    #[cfg(feature = "region-us915")]
+    fn test_us915_data_frames_cover_enabled_channels_before_reuse() {
+        let mut config = Configuration::new(Region::US915);
+        let mut mask = ChannelMask::<9>::default();
+        for bank in 0..9 {
+            mask.set_bank(bank, 0);
+        }
+        for channel in 0..5 {
+            mask.set_channel(channel, true);
+        }
+        config.channel_mask_set(mask);
+
+        let mut rng = CyclingRng(0);
+        let mut seen = [None; 5];
+        for packet in 0..5 {
+            let (tx, _) = config.create_tx_config(&mut rng, DR::_0, &Frame::Data);
+            assert!(
+                !seen.contains(&Some(tx.rf.frequency)),
+                "all enabled channels must be used before reuse (packet {packet})"
+            );
+            seen[packet] = Some(tx.rf.frequency);
+        }
+        assert!(seen.iter().all(Option::is_some));
     }
 
     #[test]

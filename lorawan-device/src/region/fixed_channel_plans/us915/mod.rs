@@ -1,10 +1,9 @@
 /// US915 region support (902..928 MHz)
 ///
-/// US902-928 end-devices SHALL support one of the two following data rate options:
+/// US902-928 end-devices SHALL support one of the two following data rate
+/// options:
 /// 1. DR0 to DR4 and DR8 to DR13 (minimum set supported for certification)
 /// 2. DR0 to DR13 (all data rates implemented)
-///
-/// Current status: DR5 and DR6 are unimplemented (LR-FHSS)
 use super::*;
 
 mod frequencies;
@@ -44,6 +43,18 @@ impl US915 {
     pub fn get_max_payload_length(datarate: DR, repeater_compatible: bool, dwell_time: bool) -> u8 {
         US915Region::get_max_payload_length(datarate, repeater_compatible, dwell_time)
     }
+
+    pub fn certified_datarates(support: ModulationSupport, rx: bool) -> u16 {
+        US915Region::certified_datarates(support, rx)
+    }
+
+    pub fn supported_sets() -> &'static [u16] {
+        US915Region::supported_sets()
+    }
+
+    pub fn satisfied_sets(support: ModulationSupport) -> u8 {
+        US915Region::satisfied_sets(support)
+    }
 }
 
 fn us915_default_freq(f: u32) -> bool {
@@ -59,12 +70,21 @@ impl Default for US915 {
 #[derive(Default, Clone)]
 pub(crate) struct US915Region;
 
+/// US915 data rate options (RP002-1.0.3):
+/// - DR0-DR4 and DR8-DR13 (minimum)
+/// - DR0-DR13 (all), where DR7 is RFU
+pub(crate) const SUPPORTED_SETS: [u16; 2] = [0x3F1F, 0x3F7F];
+
 impl ChannelRegion for US915Region {
     const DEFAULT_RX2_FREQ: u32 = 923_300_000;
     const MAX_RX1_DR_OFFSET: u8 = 3;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn supported_sets() -> &'static [u16] {
+        &SUPPORTED_SETS
     }
     fn tx_power_adjust(pw: u8) -> Option<u8> {
         // Note: FCC regulation requires hopping over at least 50 channels when using

@@ -1,4 +1,6 @@
-pub use crate::radio::{RfConfig, RxConfig, RxMode, RxQuality, TxConfig};
+use core::future::Future;
+
+pub use crate::radio::{ModulationSupport, RfConfig, RxConfig, RxMode, RxQuality, TxConfig};
 
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 pub struct Error<E>(pub E);
@@ -16,15 +18,24 @@ pub enum RxStatus {
 
 /// An asynchronous timer that allows the state machine to await
 /// between RX windows.
-#[allow(async_fn_in_trait)]
 pub trait Timer {
     fn reset(&mut self);
 
     /// Wait until millis milliseconds after reset has passed
-    async fn at(&mut self, millis: u64);
+    fn at(&self, millis: u64) -> impl Future<Output = ()>;
 
     /// Delay for millis milliseconds
-    async fn delay_ms(&mut self, millis: u64);
+    fn delay_ms(&self, millis: u64) -> impl Future<Output = ()>;
+
+    /// Milliseconds since the timer was created, used as a monotonic
+    /// clock for the duty-cycle budgets, if the timer keeps one.
+    ///
+    /// Not affected by [`Self::reset`].
+    /// Without a clock the duty-cycle waits are handed to the application,
+    /// instead of being budgeted.
+    fn now_ms(&self) -> impl Future<Output = Option<u64>> {
+        async { None }
+    }
 }
 
 /// An asynchronous radio implementation that can transmit and receive data.
@@ -38,6 +49,20 @@ pub trait PhyRxTx: Sized {
     /// Maximum power (dBm) that the radio is able to output. When preparing instructions for radio,
     /// the value of maximum power will be used as an upper bound.
     const MAX_RADIO_POWER: u8;
+
+    /// Advertise modulations this radio can transmit and receive.
+    ///
+    /// The MAC uses this to restrict which region datarates are usable.
+    ///
+    /// Defaults to LoRa only, overriden by radio.
+    const MODULATION_SUPPORT: ModulationSupport = ModulationSupport::LORA;
+
+    /// The modulation support of this radio instance.
+    ///
+    /// Defaults to [`Self::MODULATION_SUPPORT`].
+    fn modulation_support(&self) -> ModulationSupport {
+        Self::MODULATION_SUPPORT
+    }
 
     /// Transmit data buffer with the given transceiver configuration. The returned future
     /// should only complete once data have been transmitted.
