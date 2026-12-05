@@ -211,7 +211,7 @@ impl Idle {
                         let toa_ms =
                             frame_airtime_ms(&tx_config.rf.modulation, frame_len.min(255) as u8);
                         match frame {
-                            Frame::Join => mac.account_join(&tx_config, toa_ms, None),
+                            Frame::Join => mac.account_join(&tx_config, None),
                             Frame::Data => mac.account_uplink(&tx_config, toa_ms, None),
                         }
                         match response {
