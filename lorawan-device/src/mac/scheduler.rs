@@ -173,25 +173,21 @@ impl Scheduler {
     /// Wait time (ms) until `toa_ms` of join airtime fits the Table 56
     /// budget.
     /// `None` means the transmission may start now (or no join airtime has
-    /// been accrued yet).
+    /// been accrued yet, or no clock is available).
     pub(crate) fn join_wait_ms(&mut self, toa_ms: u32, now_ms: Option<u64>) -> Option<u32> {
         let join = self.join.as_mut()?;
-        if let (Some(t0), Some(now)) = (join.t0, now_ms) {
-            // Roll over to a new phase if the clock crossed a phase boundary.
-            join.credit(now_ms);
-            let phase = JoinBudget::phase_of(now.saturating_sub(t0));
-            if join.toa_ms.saturating_add(toa_ms) <= JoinBudget::cap_ms(phase) {
-                return None;
-            }
-            return Some((JoinBudget::phase_end(t0, phase) - now) as u32);
+        // Check whether epoch t0 is defined.
+        // Without a clock, the MAC cannot enforce the airtime budget.
+        let (Some(t0), Some(now)) = (join.t0, now_ms) else {
+            return None;
+        };
+        // Roll over to a new phase if the clock crossed a phase boundary.
+        join.credit(now_ms);
+        let phase = JoinBudget::phase_of(now.saturating_sub(t0));
+        if join.toa_ms.saturating_add(toa_ms) <= JoinBudget::cap_ms(phase) {
+            return None;
         }
-        // No clock: assume the day cap, and wait a full day once it is
-        // exceeded.
-        if join.toa_ms.saturating_add(toa_ms) <= JOIN_DAY_CAP_MS {
-            None
-        } else {
-            Some(24 * HOUR_MS as u32)
-        }
+        Some((JoinBudget::phase_end(t0, phase) - now) as u32)
     }
 
     /// Join completed: the join-cycle state is done.
@@ -380,10 +376,12 @@ mod test {
     }
 
     #[test]
-    fn the_join_budget_without_a_clock_uses_the_day_cap() {
+    fn the_join_budget_is_not_enforced_without_a_clock() {
         let mut scheduler = Scheduler::new();
-        scheduler.account_join_budget(1_000, None);
-        assert_eq!(scheduler.join_wait_ms(7_000, None), None);
-        assert_eq!(scheduler.join_wait_ms(8_000, None), Some(24 * HOUR as u32));
+        // No clock: the airtime budget is not enforced in MAC.
+        for _ in 0..10 {
+            assert_eq!(scheduler.join_wait_ms(1_500, None), None);
+            scheduler.account_join_budget(1_500, None);
+        }
     }
 }
