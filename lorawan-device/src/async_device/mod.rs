@@ -1,6 +1,6 @@
 //! LoRaWAN device which uses async-await for driving the protocol state against pin and timer events,
 //! allowing for asynchronous radio implementations. Requires the `async` feature.
-use super::mac::{self, FcntDown, Frame, Mac, Window};
+use super::mac::{self, FcntDown, Frame, Mac, Window, frame_airtime_ms};
 pub use super::{
     Downlink, JoinMode,
     mac::{NetworkCredentials, SendData, Session},
@@ -531,8 +531,7 @@ where
                 persist_identity(&mut self.store, &self.mac).await?;
 
                 // Transmit the join payload
-                let ms = self
-                    .radio
+                self.radio
                     .tx(tx_config, self.radio_buffer.as_ref_for_read())
                     .await
                     .map_err(Error::Radio)?;
@@ -540,7 +539,7 @@ where
 
                 // Receive join response within RX window
                 self.timer.reset();
-                let response = self.rx_downlink(&Frame::Join, ms, &rx_windows).await?;
+                let response = self.rx_downlink(&Frame::Join, &rx_windows).await?;
                 if matches!(response, mac::Response::JoinSuccess) {
                     // The next join rejects an accept repeating this JoinNonce.
                     persist_identity(&mut self.store, &self.mac).await?;
@@ -627,16 +626,14 @@ where
         loop {
             let cycle = loop {
                 // Transmit the (possibly replaced) frame
-                let ms = self
-                    .radio
-                    .tx(tx_config, self.retransmit_buffer.as_ref_for_read())
-                    .await
-                    .map_err(Error::Radio)?;
-                self.mac.account_uplink(&tx_config, ms, self.timer.now_ms().await);
+                let frame = self.retransmit_buffer.as_ref_for_read();
+                let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, frame.len().min(255) as u8);
+                self.radio.tx(tx_config, frame).await.map_err(Error::Radio)?;
+                self.mac.account_uplink(&tx_config, toa_ms, self.timer.now_ms().await);
 
                 // Wait for received data within window
                 self.timer.reset();
-                let response = self.rx_downlink(&Frame::Data, ms, &rx_windows).await?;
+                let response = self.rx_downlink(&Frame::Data, &rx_windows).await?;
                 match response {
                     // NbTrans: the MAC will resend this frame with the same FCntUp
                     mac::Response::Retransmit => {
@@ -923,17 +920,14 @@ where
     async fn rx_downlink(
         &mut self,
         frame: &Frame,
-        window_delay: u32,
         rx_windows: &mac::RxWindows,
     ) -> Result<mac::Response, Error<R::PhyError>> {
         self.radio_buffer.clear();
 
         let rx1_rf = rx_windows.get(&Window::_1);
         let rx1_timing = self.radio.get_rx_window_timing(&rx1_rf);
-        let rx1_start_delay = apply_window_offset(
-            self.mac.get_rx_delay(frame, &Window::_1).saturating_add(window_delay),
-            rx1_timing.offset_ms,
-        );
+        let rx1_start_delay =
+            apply_window_offset(self.mac.get_rx_delay(frame, &Window::_1), rx1_timing.offset_ms);
 
         debug!("Starting RX1 in {} ms.", rx1_start_delay);
         // Sleep or listen in RXC.
@@ -959,10 +953,8 @@ where
 
         let rx2_rf = rx_windows.get(&Window::_2);
         let rx2_timing = self.radio.get_rx_window_timing(&rx2_rf);
-        let rx2_start_delay = apply_window_offset(
-            self.mac.get_rx_delay(frame, &Window::_2).saturating_add(window_delay),
-            rx2_timing.offset_ms,
-        );
+        let rx2_start_delay =
+            apply_window_offset(self.mac.get_rx_delay(frame, &Window::_2), rx2_timing.offset_ms);
         debug!("RX1 did not receive anything. Awaiting RX2 for {} ms.", rx2_start_delay);
         // Sleep or listen in RXC.
         let _ = self.between_windows(rx2_start_delay).await?;

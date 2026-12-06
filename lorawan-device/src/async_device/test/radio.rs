@@ -92,12 +92,11 @@ impl PhyRxTx for TestRadio {
         self.modulation_support
     }
 
-    async fn tx(&mut self, config: TxConfig, buffer: &[u8]) -> Result<u32, Self::PhyError> {
-        let length = buffer.len();
+    async fn tx(&mut self, config: TxConfig, buffer: &[u8]) -> Result<(), Self::PhyError> {
         let uplink = Uplink::new(buffer, config).map_err(|_| "Parse error")?;
         self.uplinks.lock().await.push(uplink);
         self.current_config = None;
-        Ok(length as u32)
+        Ok(())
     }
 
     async fn setup_rx(&mut self, config: RxConfig) -> Result<(), Self::PhyError> {
