@@ -45,9 +45,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Add join retransmission backoff per TS001 §7 (Table 56).
 - Breaking: `join()` returns the new variant to signal application while
   backoff is due: `Error::DutyCycleBackoff { remaining_ms }`
+- Breaking: `send()` returns `Error::DutyCycleBackoff { remaining_ms }`
+  when the band budget is exhausted
 - Breaking: `async_device::radio::PhyRxTx::tx` returns `Result<(), _>`. The
   `u32` was added to the RX window delays, and every radio returned 0; use
   `RxWindowTiming::offset_ms` to shift the windows
+- Track the regional duty-cycle band budgets (EU868 ETSI sub-bands,
+  EU433/AS923/RU864 sub-bands): per-band airtime over a 1-hour window.
+  Channel selection skips exhausted bands. The budgets are only enforced
+  for `async_device`
 
 ## [v0.12.1]
 
