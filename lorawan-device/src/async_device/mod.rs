@@ -1002,6 +1002,7 @@ where
                 match event {
                     DeviceEvent::ResetMac => {
                         mac.reset(true);
+                        *periodicity_override = None;
                         Ok(None)
                     }
                     DeviceEvent::ResetDevice => {
