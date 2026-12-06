@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
 
+- Breaking: lorawan-radio: `PhyRxTx::tx` returns `Result<(), _>`, following lorawan-device
 - lorawan-radio: Add `RadioKind::MODULATION_SUPPORT` (LoRa only on every chip for now), passed on to the LoRaWAN stack
 - Breaking: lorawan-radio: `lorawan_radio::Error` gains `UnsupportedModulation`, returned for an FSK or LR-FHSS configuration
 - `cad()` keeps waiting when the IRQ wait returns without `CadDone`, as `tx()` and `rx()` already do, instead of hitting `unreachable!()`; a stale interrupt left over from an earlier operation could trigger it on STM32WL (#418)

@@ -144,7 +144,7 @@ where
     // Advertise which modulations radio actually supports.
     const MODULATION_SUPPORT: ModulationSupport = RK::MODULATION_SUPPORT;
 
-    async fn tx(&mut self, config: TxConfig, buffer: &[u8]) -> Result<u32, Self::PhyError> {
+    async fn tx(&mut self, config: TxConfig, buffer: &[u8]) -> Result<(), Self::PhyError> {
         let bb = lora_modulation(&config.rf)?;
         let mdltn_params = self
             .lora
@@ -157,7 +157,7 @@ where
             .prepare_for_tx(&mdltn_params, &mut tx_pkt_params, config.pw.into(), buffer)
             .await?;
         self.lora.tx().await?;
-        Ok(0)
+        Ok(())
     }
 
     async fn setup_rx(&mut self, config: RxConfig) -> Result<(), Self::PhyError> {

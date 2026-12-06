@@ -66,7 +66,7 @@ pub trait PhyRxTx: Sized {
 
     /// Transmit data buffer with the given transceiver configuration. The returned future
     /// should only complete once data have been transmitted.
-    async fn tx(&mut self, config: TxConfig, buf: &[u8]) -> Result<u32, Self::PhyError>;
+    async fn tx(&mut self, config: TxConfig, buf: &[u8]) -> Result<(), Self::PhyError>;
 
     /// Configures the radio to receive data. This future should not actually await the data itself.
     async fn setup_rx(&mut self, config: RxConfig) -> Result<(), Self::PhyError>;
