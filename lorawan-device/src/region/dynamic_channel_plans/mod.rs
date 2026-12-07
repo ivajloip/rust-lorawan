@@ -273,9 +273,25 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
                     self.enable_default_channels();
                     eligible = self.eligible_data_channels(datarate);
                 }
+                // Skip channels whose duty-cycle band is exhausted. Keep the
+                // original set if every channel is exhausted (the check then
+                // reports the wait).
                 if let Some(band_free) = band_free {
-                    let _ = band_free;
-                    debug!("TODO: select_tx_channel: band filtering not implemented yet");
+                    let filtered =
+                        self.channels.iter().enumerate().fold(0u128, |mask, (index, channel)| {
+                            if eligible & (1u128 << index) != 0
+                                && channel.as_ref().is_none_or(|ch| {
+                                    self.duty_cycle_band(ch.ul_frequency()).is_none_or(band_free)
+                                })
+                            {
+                                mask | (1u128 << index)
+                            } else {
+                                mask
+                            }
+                        });
+                    if filtered != 0 {
+                        eligible = filtered;
+                    }
                 }
                 let index = self
                     .data_channel_selector
@@ -622,6 +638,42 @@ mod tests {
         let mut rng = SeqRng(3);
         let (tx, _) = config.create_tx_config(&mut rng, DR::_2, &Frame::Data, None);
         assert_ne!(tx.rf.frequency, 867_100_000, "channel 3 only supports DR5");
+    }
+
+    #[test]
+    fn channels_in_an_exhausted_band_are_skipped() {
+        let mut config = Configuration::new(Region::EU868);
+        let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
+        // A channel in band K (863-865 MHz), away from the defaults in band M.
+        assert_eq!(
+            config.handle_new_channel(3, 864_500_000, dr, ModulationSupport::LORA),
+            (true, true)
+        );
+
+        // Band M (868.0-868.6 MHz) is exhausted.
+        let band_free = |band: &DutyCycleBand| band.freq_min != 868_000_000;
+        let mut rng = ZeroRng;
+        let (tx, _) = config.create_tx_config(&mut rng, DR::_5, &Frame::Data, Some(&band_free));
+
+        // Selection skipped the exhausted band and landed on band K.
+        assert_eq!(tx.rf.frequency, 864_500_000);
+    }
+
+    #[test]
+    fn selection_keeps_the_original_set_when_all_bands_are_exhausted() {
+        let mut config = Configuration::new(Region::EU868);
+
+        // Every band is exhausted.
+        let band_free = |_: &DutyCycleBand| false;
+        let mut rng = ZeroRng;
+        let (tx, _) = config.create_tx_config(&mut rng, DR::_5, &Frame::Data, Some(&band_free));
+
+        // Selection fell back to the original set instead of failing.
+        assert!(
+            matches!(tx.rf.frequency, 868_100_000 | 868_300_000 | 868_500_000),
+            "unexpected channel {} Hz",
+            tx.rf.frequency
+        );
     }
 
     #[test]

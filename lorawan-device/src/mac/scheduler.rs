@@ -312,11 +312,28 @@ impl Scheduler {
     /// Whether any more airtime fits the band budget of `band`.
     pub(crate) fn band_available(
         &self,
-        _band: &crate::region::DutyCycleBand,
-        _now_ms: Option<u64>,
+        band: &crate::region::DutyCycleBand,
+        now_ms: Option<u64>,
     ) -> bool {
-        debug!("TODO: band_available: not enforced yet");
-        true
+        // Without a clock the application handles the duty cycle.
+        let Some(now) = now_ms else {
+            return true;
+        };
+        let Some(index) = self.bands.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
+        }) else {
+            // No ledger yet: the whole window is free.
+            return true;
+        };
+        let slot = self.bands[index].as_ref().unwrap();
+        if let Some(start) = slot.window_start
+            && now >= start.saturating_add(HOUR_MS)
+        {
+            // The window has rolled over.
+            return true;
+        }
+        slot.toa_ms.saturating_add(1) <= slot.allowed_ms()
     }
 
     /// The airtime accrued in the ledger of `band`.
@@ -485,6 +502,17 @@ mod test {
         assert_eq!(scheduler.band_wait_ms(&b, 1_000, None), None);
         assert_eq!(scheduler.band_wait_ms(&b, 10_000, None), None);
         assert_eq!(scheduler.band_toa_ms(&b), Some(3_000));
+    }
+
+    #[test]
+    fn an_exhausted_band_remains_available_without_a_clock() {
+        let mut scheduler = Scheduler::new();
+        let b = band(1, 1000); // 0.1 %: 3_600 ms per hour
+        scheduler.account_band(&b, 3_600, Some(0));
+        // With a clock the exhausted band is unavailable.
+        assert!(!scheduler.band_available(&b, Some(0)));
+        // Without a clock the application handles the duty cycle.
+        assert!(scheduler.band_available(&b, None));
     }
 
     #[test]
