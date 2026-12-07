@@ -508,17 +508,15 @@ impl Session {
         // MAC answers take priority over application data. If they fit in
         // FOpts, keep the application payload. Otherwise send them in FPort 0
         // and truncate only at the current data rate's maximum payload.
-        let max_frm_payload =
-            max_mac_payload_len.saturating_sub(FHDR_MIN_LEN as u8 + FPORT_LEN as u8) as usize;
         let mac_commands = self.uplink.mac_commands();
-        let mac_commands_len = mac_commands_prefix_len(mac_commands, max_frm_payload);
+        let (keep_app_payload, mac_commands_len) = uplink_payload_plan(
+            matches!(&app_payload, AppPayload::Data { .. }),
+            mac_commands,
+            max_mac_payload_len,
+        );
         self.app_payload_dropped = false;
         let (f_opts, payload) = match app_payload {
-            // Keep the application payload only when the queued MAC answers
-            // fit in FOpts and within the current data rate's payload limit.
-            AppPayload::Data { f_port, data }
-                if mac_commands.len() <= FOPTS_MAX_LEN.min(max_frm_payload) =>
-            {
+            AppPayload::Data { f_port, data } if keep_app_payload => {
                 (mac_commands, Payload::Data { f_port, data })
             }
             AppPayload::Data { data, .. } => {
@@ -792,6 +790,28 @@ fn mac_commands_prefix_len(data: &[u8], max_len: usize) -> usize {
     len
 }
 
+/// The payload plan of a prepared uplink.
+///
+/// The application payload is kept only while the queued MAC answers fit
+/// in FOpts and in the data rate's payload limit.
+/// Otherwise they replace it on FPort 0, truncated to that limit.
+///
+/// Returns whether the application payload is kept and the FRMPayload
+/// length when it is not.
+pub(crate) fn uplink_payload_plan(
+    app_payload_is_data: bool,
+    mac_commands: &[u8],
+    max_mac_payload_len: u8,
+) -> (bool, usize) {
+    let max_frm_payload =
+        max_mac_payload_len.saturating_sub(FHDR_MIN_LEN as u8 + FPORT_LEN as u8) as usize;
+    if app_payload_is_data && mac_commands.len() <= FOPTS_MAX_LEN.min(max_frm_payload) {
+        (true, 0)
+    } else {
+        (false, mac_commands_prefix_len(mac_commands, max_frm_payload))
+    }
+}
+
 /// Next lower region-supported data rate, if any.
 fn next_lower_datarate(
     support: ModulationSupport,
@@ -896,6 +916,8 @@ mod tests {
             (50, 0, 1), // larger data frame
             (0, 1, 0),  // FPort-0 command frame
             (10, 1, 1), // data frame with a command in FOpts
+            (0, 0, 1),  // empty data frame: the FPort byte is still emitted
+            (5, 16, 1), // more MAC answers than FOpts: data is replaced
         ];
         for &(data_len, n_cmds, fport) in cases {
             let mut mac = eu868_mac();
@@ -909,7 +931,7 @@ mod tests {
             let mut buf = RadioBuffer::<256>::new();
             mac.prepare_frame(&send_data, &mut buf, 255).expect("frame prepares");
             let actual = buf.as_ref_for_read().len();
-            let est = Mac::estimated_frame_len(data_len, &cmds);
+            let est = Mac::estimated_frame_len(fport, data_len, &cmds, 255);
             assert_eq!(est, actual, "data_len={data_len} cmds={n_cmds} fport={fport}");
         }
     }

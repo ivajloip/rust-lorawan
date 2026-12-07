@@ -12,7 +12,6 @@ use crate::{
 use heapless::Vec;
 use lora_modulation::Modulation;
 use lorawan::maccommands::SerializableMacCommand;
-use lorawan::packet_length::phy::mac::fhdr::FOPTS_MAX_LEN;
 use lorawan::parser::DevAddr;
 use lorawan::types::DR;
 
@@ -364,10 +363,23 @@ impl Mac {
         let (tx_config, rx_windows) = self.tx_config_and_windows(rng, now_ms);
         let band = self.region.duty_cycle_band(tx_config.rf.frequency);
         // A pending package answer replaces the application data, so
-        // estimate whichever frame is actually sent.
+        // estimate whichever frame is actually sent. Any non-zero FPort
+        // gives the same length.
         let toa_ms = match self.scheduler.pending_package_answer_len() {
-            Some(len) => frame_airtime_ms(&tx_config.rf.modulation, (13 + len).min(255) as u8),
-            None => self.estimate_uplink_airtime_ms(send_data, &tx_config.rf.modulation),
+            Some(len) => {
+                let frame_len = Self::estimated_frame_len(
+                    1,
+                    len,
+                    self.pending_mac_commands(),
+                    max_mac_payload_len,
+                );
+                frame_airtime_ms(&tx_config.rf.modulation, frame_len.min(255) as u8)
+            }
+            None => self.estimate_uplink_airtime_ms(
+                send_data,
+                &tx_config.rf.modulation,
+                max_mac_payload_len,
+            ),
         };
         if let Some(remaining_ms) =
             band.and_then(|b| self.scheduler.band_wait_ms(b, toa_ms, now_ms))
@@ -407,25 +419,42 @@ impl Mac {
     }
 
     /// Estimate the airtime (ms) of the uplink about to be prepared.
-    fn estimate_uplink_airtime_ms(&self, send_data: &SendData<'_>, modulation: &Modulation) -> u32 {
-        let len = Self::estimated_frame_len(send_data.data.len(), self.pending_mac_commands());
+    fn estimate_uplink_airtime_ms(
+        &self,
+        send_data: &SendData<'_>,
+        modulation: &Modulation,
+        max_mac_payload_len: u8,
+    ) -> u32 {
+        let len = Self::estimated_frame_len(
+            send_data.fport,
+            send_data.data.len(),
+            self.pending_mac_commands(),
+            max_mac_payload_len,
+        );
         let ms = frame_airtime_ms(modulation, len.min(255) as u8);
         debug!("uplink airtime estimate: {} bytes -> {} ms", len.min(255), ms);
         ms
     }
 
-    /// The number of bytes the prepared uplink frame occupies on air.
-    fn estimated_frame_len(data_len: usize, mac_commands: &[u8]) -> usize {
-        let fopts_len = mac_commands.len().min(FOPTS_MAX_LEN);
-        if data_len > 0 {
+    /// The number of bytes the prepared uplink frame occupies on air,
+    /// from the same payload plan the builder uses.
+    fn estimated_frame_len(
+        fport: u8,
+        data_len: usize,
+        mac_commands: &[u8],
+        max_mac_payload_len: u8,
+    ) -> usize {
+        let (keep_app_payload, mac_commands_len) =
+            session::uplink_payload_plan(fport != 0, mac_commands, max_mac_payload_len);
+        if keep_app_payload {
             // MHDR + FHDR (incl. FOpts) + FPort + data + MIC.
-            13 + fopts_len + data_len
-        } else if !mac_commands.is_empty() {
-            // MHDR + FHDR + FPort(0) + FRMPayload + MIC.
-            13 + mac_commands.len()
-        } else {
-            // MHDR + FHDR + MIC.
+            13 + mac_commands.len() + data_len
+        } else if mac_commands_len == 0 {
+            // MHDR + FHDR + MIC: no payload at all.
             12
+        } else {
+            // MHDR + FHDR + FPort(0) + FRMPayload + MIC.
+            13 + mac_commands_len
         }
     }
 
