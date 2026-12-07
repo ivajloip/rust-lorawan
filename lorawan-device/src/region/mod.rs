@@ -166,7 +166,6 @@ pub(crate) trait ChannelRegion {
     }
 
     fn duty_cycle_bands() -> &'static [DutyCycleBand] {
-        debug!("TODO: duty_cycle_bands: not implemented yet");
         &[]
     }
 

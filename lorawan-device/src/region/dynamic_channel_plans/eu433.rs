@@ -28,12 +28,22 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
 /// - DR0-DR7
 pub(crate) const SUPPORTED_SETS: [u16; 2] = [0x003F, 0x00FF];
 
+// ETSI EN 300 220-2 V3.3.1 (2025-03) band H (RP002-1.0.4).
+// 433.05-434.79 MHz, ≤ 10 %
+const BANDS: [DutyCycleBand; 1] =
+    [DutyCycleBand { freq_min: 433_050_000, freq_max: 434_790_000, regulation: 10 }];
+const _: () = assert!(BANDS.len() <= crate::mac::scheduler::MAX_BANDS);
+
 impl ChannelRegion for EU433Region {
     const DEFAULT_RX2_FREQ: u32 = 434_665_000;
     const MAX_RX1_DR_OFFSET: u8 = 5;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn duty_cycle_bands() -> &'static [DutyCycleBand] {
+        &BANDS
     }
 
     fn supported_sets() -> &'static [u16] {

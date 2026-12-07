@@ -28,12 +28,28 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
 /// - DR0-DR7
 pub(crate) const SUPPORTED_SETS: [u16; 2] = [0x003F, 0x00FF];
 
+// RU864-870 sub-bands per Russian regulation (RP002-1.0.4 §2.13.2).
+// Uncovered frequencies are unrestricted (no global band).
+const BANDS: [DutyCycleBand; 3] = [
+    // 864-865 MHz, ≤ 0.1 %
+    DutyCycleBand { freq_min: 864_000_000, freq_max: 865_000_000, regulation: 1000 },
+    // 866-868 MHz, ≤ 1 %
+    DutyCycleBand { freq_min: 866_000_000, freq_max: 868_000_000, regulation: 100 },
+    // 868.7-869.2 MHz, ≤ 10 %
+    DutyCycleBand { freq_min: 868_700_000, freq_max: 869_200_000, regulation: 10 },
+];
+const _: () = assert!(BANDS.len() <= crate::mac::scheduler::MAX_BANDS);
+
 impl ChannelRegion for RU864Region {
     const DEFAULT_RX2_FREQ: u32 = 869_100_000;
     const MAX_RX1_DR_OFFSET: u8 = 5;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn duty_cycle_bands() -> &'static [DutyCycleBand] {
+        &BANDS
     }
 
     fn supported_sets() -> &'static [u16] {
