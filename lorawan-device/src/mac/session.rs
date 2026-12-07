@@ -851,7 +851,7 @@ mod tests {
     use crate::SetDatarateError;
     use crate::mac::Mac;
     use crate::radio::ModulationSupport;
-    use crate::radio::{RadioBuffer, RfConfig};
+    use crate::radio::{RadioBuffer, RfConfig, TxConfig};
     use crate::region;
     use crate::{AppSKey, Downlink, NwkSKey};
     use core::num::NonZeroU8;
@@ -1873,5 +1873,50 @@ mod tests {
         assert_eq!(next_lower_datarate(support, &region, DR::_8), Some(DR::_7));
         // An FSK-capable radio left on DR7 backs off to DR6.
         assert_eq!(next_lower_datarate(support, &region, DR::_7), Some(DR::_6));
+    }
+
+    #[test]
+    fn the_uplink_airtime_is_charged_to_the_band_ledger() {
+        let mut mac = eu868_mac();
+        let dr = mac.region.get_datarate(5).unwrap();
+        let rf =
+            RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
+        let tx_config = TxConfig { pw: 14, rf };
+        let band = *mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap();
+        mac.account_uplink(&tx_config, 36_000, Some(0));
+        assert_eq!(mac.scheduler.band_toa_ms(&band), Some(36_000));
+    }
+
+    #[test]
+    fn the_join_airtime_is_charged_to_the_band_ledger() {
+        use crate::mac::{JOIN_REQUEST_LEN, frame_airtime_ms};
+        let mut mac = eu868_mac();
+        let dr = mac.region.get_datarate(5).unwrap();
+        let rf =
+            RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
+        let tx_config = TxConfig { pw: 14, rf };
+        let band = *mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap();
+        let join_toa = frame_airtime_ms(&tx_config.rf.modulation, JOIN_REQUEST_LEN);
+        mac.account_join(&tx_config, Some(0));
+        assert_eq!(mac.scheduler.band_toa_ms(&band), Some(join_toa));
+    }
+
+    #[test]
+    #[cfg(feature = "region-in865")]
+    fn a_region_without_band_tables_accounts_no_airtime() {
+        let mut mac = Mac::new(
+            region::Configuration::new(region::Region::IN865),
+            14,
+            0,
+            ModulationSupport::LORA,
+        );
+        let dr = mac.region.get_datarate(5).unwrap();
+        let rf =
+            RfConfig { frequency: 865_100_000, modulation: dr.modulation, max_payload_len: 255 };
+        let tx_config = TxConfig { pw: 14, rf };
+        assert!(mac.region.duty_cycle_band(tx_config.rf.frequency).is_none());
+        mac.account_uplink(&tx_config, 36_000, Some(0));
+        mac.account_join(&tx_config, Some(0));
+        assert_eq!(mac.scheduler.band_ledger_count(), 0);
     }
 }

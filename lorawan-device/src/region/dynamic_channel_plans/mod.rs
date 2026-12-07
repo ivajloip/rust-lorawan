@@ -313,12 +313,7 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
     }
 
     fn duty_cycle_band(&self, freq_hz: u32) -> Option<&DutyCycleBand> {
-        debug!(
-            "TODO: duty_cycle_band: not implemented yet for {} Hz ({} bands)",
-            freq_hz,
-            R::duty_cycle_bands().len()
-        );
-        None
+        R::duty_cycle_bands().iter().find(|band| (band.freq_min..band.freq_max).contains(&freq_hz))
     }
 
     fn snapshot_selection(&mut self) {

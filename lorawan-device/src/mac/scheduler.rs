@@ -1,7 +1,7 @@
 /// Uplink scheduler.
 ///
-/// Keeps track of the TS001 §7 join airtime budget and the retransmission
-/// interval.
+/// Keeps track of the TS001 §7 join airtime budget, the retransmission
+/// interval and the regional airtime ledgers, which survive session resets.
 ///
 /// Also acts as storage for the pending package answers:
 /// - certification (FPort 224)
@@ -21,8 +21,14 @@ pub(crate) struct Scheduler {
     /// Staged multicast setup answers.
     #[cfg(feature = "multicast")]
     multicast_setup: Option<heapless::Vec<u8, 256>>,
+    /// The regional airtime ledgers, one per duty-cycle band seen so far.
+    bands: [Option<BandBudget>; MAX_BANDS],
 }
 
+/// The most duty-cycle bands of any region (EU868).
+// TODO: use a feature-based const sized to the selected regions.
+pub(crate) const MAX_BANDS: usize = 7;
+/// The duty-cycle window: 1 hour.
 const HOUR_MS: u64 = 3_600_000;
 
 // TS001 §7 Table 56:
@@ -30,6 +36,34 @@ const HOUR_MS: u64 = 3_600_000;
 const JOIN_PHASE_CAP_MS: u32 = 36_000;
 // Then 0.01 % per 24 h day.
 const JOIN_DAY_CAP_MS: u32 = 8_700;
+/// The regional airtime ledger of one duty-cycle band: the airtime since the
+/// current 1-hour window started. The window rolls over on the clock.
+#[derive(Debug, Clone, Copy)]
+struct BandBudget {
+    freq_min: u32,
+    freq_max: u32,
+    /// The start of the current window. `None` while no clock has been seen.
+    window_start: Option<u64>,
+    /// The airtime accrued in the current window.
+    toa_ms: u32,
+}
+
+impl BandBudget {
+    fn new(band: &crate::region::DutyCycleBand, now_ms: Option<u64>) -> Self {
+        Self { freq_min: band.freq_min, freq_max: band.freq_max, window_start: now_ms, toa_ms: 0 }
+    }
+
+    /// Roll the window over when the clock shows the hour has passed.
+    fn credit(&mut self, now_ms: Option<u64>) {
+        if let (Some(start), Some(now)) = (self.window_start, now_ms)
+            && now >= start.saturating_add(HOUR_MS)
+        {
+            self.window_start = Some(now);
+            self.toa_ms = 0;
+        }
+    }
+}
+
 /// Join-cycle state (TS001 §7): airtime of the current Table 56 phase and
 /// the retransmission interval of a failed attempt.
 #[derive(Debug)]
@@ -102,6 +136,7 @@ impl Scheduler {
             certification: None,
             #[cfg(feature = "multicast")]
             multicast_setup: None,
+            bands: [None; MAX_BANDS],
         }
     }
     /// Stage a certification answer, replacing a previously staged one.
@@ -170,6 +205,39 @@ impl Scheduler {
         }
     }
 
+    /// The ledger slot of `band`, creating it on first use.
+    fn band_slot(
+        &mut self,
+        band: &crate::region::DutyCycleBand,
+        now_ms: Option<u64>,
+    ) -> &mut BandBudget {
+        let index = self
+            .bands
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
+            })
+            .or_else(|| self.bands.iter().position(|slot| slot.is_none()))
+            .expect("a free band slot");
+        self.bands[index].get_or_insert_with(|| BandBudget::new(band, now_ms))
+    }
+
+    /// Account a transmission's airtime to the regional budget of `band`.
+    pub(crate) fn account_band(
+        &mut self,
+        band: &crate::region::DutyCycleBand,
+        toa_ms: u32,
+        now_ms: Option<u64>,
+    ) {
+        let slot = self.band_slot(band, now_ms);
+        slot.credit(now_ms);
+        if slot.window_start.is_none() {
+            slot.window_start = now_ms;
+        }
+        slot.toa_ms = slot.toa_ms.saturating_add(toa_ms);
+    }
+
     /// How long to wait (ms) before `toa_ms` more airtime fits the band budget.
     pub(crate) fn band_wait_ms(
         &mut self,
@@ -219,6 +287,22 @@ impl Scheduler {
     ) -> bool {
         debug!("TODO: band_available: not enforced yet");
         true
+    }
+
+    /// The airtime accrued in the ledger of `band`.
+    #[cfg(test)]
+    pub(crate) fn band_toa_ms(&self, band: &crate::region::DutyCycleBand) -> Option<u32> {
+        self.bands
+            .iter()
+            .flatten()
+            .find(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
+            .map(|b| b.toa_ms)
+    }
+
+    /// The number of bands with a ledger slot.
+    #[cfg(test)]
+    pub(crate) fn band_ledger_count(&self) -> usize {
+        self.bands.iter().flatten().count()
     }
 
     /// Join completed: the join-cycle state is done.

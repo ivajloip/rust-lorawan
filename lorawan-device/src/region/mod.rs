@@ -1108,6 +1108,27 @@ mod tests {
 
     #[test]
     #[cfg(feature = "region-eu868")]
+    fn test_duty_cycle_band_eu868() {
+        let r = Configuration::new(Region::EU868);
+        // ETSI sub-bands
+        assert_eq!(r.duty_cycle_band(863_500_000).unwrap().regulation, 1000);
+        assert_eq!(r.duty_cycle_band(868_100_000).unwrap().regulation, 100);
+        assert_eq!(r.duty_cycle_band(868_500_000).unwrap().regulation, 100);
+        assert_eq!(r.duty_cycle_band(869_000_000).unwrap().regulation, 1000);
+        // the RX2 frequency 869.525 is in the 10 % band
+        assert_eq!(r.duty_cycle_band(869_525_000).unwrap().regulation, 10);
+        assert_eq!(r.duty_cycle_band(869_900_000).unwrap().regulation, 100);
+        // uncovered gaps fall to the global band
+        assert_eq!(r.duty_cycle_band(868_650_000).unwrap().regulation, 1000);
+        assert_eq!(r.duty_cycle_band(869_300_000).unwrap().regulation, 1000);
+        assert_eq!(r.duty_cycle_band(869_675_000).unwrap().regulation, 1000);
+        // outside the band table: no duty cycle tracked, but restrictions
+        // are (hopefully) handled by other means
+        assert!(r.duty_cycle_band(871_000_000).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "region-eu868")]
     fn test_dynamic_region_frequency_range() {
         let r = Configuration::new(Region::EU868);
         assert!(r.frequency_valid(863_000_000));

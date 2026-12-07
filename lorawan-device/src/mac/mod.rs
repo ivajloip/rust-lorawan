@@ -313,22 +313,28 @@ impl Mac {
         self.state = State::Joined(session);
     }
 
-    /// Account an attempted unicast uplink of `toa_ms`.
+    /// Account a completed uplink transmission of `toa_ms` to its channel's band budget.
     pub(crate) fn account_uplink(
         &mut self,
-        _tx_config: &radio::TxConfig,
+        tx_config: &radio::TxConfig,
         toa_ms: u32,
-        _now_ms: Option<u64>,
+        now_ms: Option<u64>,
     ) {
-        trace!("accounting uplink airtime: {} ms", toa_ms);
+        if let Some(band) = self.region.duty_cycle_band(tx_config.rf.frequency) {
+            self.scheduler.account_band(band, toa_ms, now_ms);
+        }
     }
 
     /// Account an attempted Join-Request. The airtime is derived from the
-    /// frame length and the modulation properties in `tx_config`.
+    /// frame length and the modulation properties in `tx_config`, and is
+    /// charged to the join-phase budget and to the band of the chosen
+    /// channel.
     pub(crate) fn account_join(&mut self, tx_config: &radio::TxConfig, now_ms: Option<u64>) {
         let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, JOIN_REQUEST_LEN);
-        trace!("accounting join airtime: {} ms", toa_ms);
         self.scheduler.account_join_budget(toa_ms, now_ms);
+        if let Some(band) = self.region.duty_cycle_band(tx_config.rf.frequency) {
+            self.scheduler.account_band(band, toa_ms, now_ms);
+        }
     }
 
     /// Prepare the radio buffer for transmitting a data frame and provide the radio configuration
