@@ -857,7 +857,7 @@ mod tests {
     use core::num::NonZeroU8;
     use lorawan::creator::{DataFrame, Payload};
     use lorawan::default_crypto::DefaultCrypto;
-    use lorawan::maccommandcreator::LinkADRAnsCreator;
+    use lorawan::maccommandcreator::{LinkADRAnsCreator, LinkCheckReqCreator};
     use lorawan::parser::{
         DataFrameType, DecryptedDataPayload, DevAddr, EncryptedDataPayload, FrmPayload,
     };
@@ -885,6 +885,33 @@ mod tests {
 
     fn session() -> Session {
         Session::new(NwkSKey::from([2; 16]), AppSKey::from([1; 16]), DevAddr::from_value(1))
+    }
+
+    #[test]
+    fn frame_len_estimate_matches_the_prepared_frame() {
+        // (data length, queued LinkCheckReq count, FPort).
+        let cases: &[(usize, usize, u8)] = &[
+            (0, 0, 0),  // empty uplink: MHDR + FHDR + MIC
+            (3, 0, 1),  // small data frame
+            (50, 0, 1), // larger data frame
+            (0, 1, 0),  // FPort-0 command frame
+            (10, 1, 1), // data frame with a command in FOpts
+        ];
+        for &(data_len, n_cmds, fport) in cases {
+            let mut mac = eu868_mac();
+            mac.set_session(session());
+            for _ in 0..n_cmds {
+                mac.get_session_mut().unwrap().uplink.add_mac_command(LinkCheckReqCreator::new());
+            }
+            let cmds = mac.pending_mac_commands().to_vec();
+            let data = vec![0xAAu8; data_len];
+            let send_data = SendData { data: &data, fport, confirmed: false };
+            let mut buf = RadioBuffer::<256>::new();
+            mac.prepare_frame(&send_data, &mut buf, 255).expect("frame prepares");
+            let actual = buf.as_ref_for_read().len();
+            let est = Mac::estimated_frame_len(data_len, &cmds);
+            assert_eq!(est, actual, "data_len={data_len} cmds={n_cmds} fport={fport}");
+        }
     }
 
     #[test]
@@ -1132,6 +1159,7 @@ mod tests {
             &mut SeqRng(0),
             &mut tx,
             &SendData { data: &[], fport: 1, confirmed: false },
+            None,
         )
         .unwrap();
         let fctrl = EncryptedDataPayload::parse(tx.as_mut_for_read()).unwrap().fhdr().fctrl();
@@ -1192,6 +1220,7 @@ mod tests {
             &mut SeqRng(0),
             &mut tx,
             &SendData { data: &[0xAA], fport: 5, confirmed: false },
+            None,
         )
         .unwrap();
         let decrypted = DecryptedDataPayload::decrypt_in_place(
@@ -1229,6 +1258,7 @@ mod tests {
             &mut SeqRng(0),
             &mut tx,
             &SendData { data: &[0xAA], fport: 5, confirmed: false },
+            None,
         )
         .unwrap();
         let decrypted = DecryptedDataPayload::decrypt_in_place(
@@ -1253,6 +1283,7 @@ mod tests {
             &mut SeqRng(0),
             &mut tx,
             &SendData { data: &[0xAA], fport: 5, confirmed: false },
+            None,
         )
         .unwrap();
         let decrypted = DecryptedDataPayload::decrypt_in_place(
@@ -1530,6 +1561,7 @@ mod tests {
             &mut rng,
             &mut tx,
             &SendData { data: &[1, 2, 3], fport: 1, confirmed: false },
+            None,
         )
         .unwrap();
 
@@ -1549,9 +1581,10 @@ mod tests {
                 &mut rng,
                 &mut tx,
                 &SendData { data: &[1, 2, 3], fport: 1, confirmed: false },
+                None,
             )
             .unwrap();
-        let (second, second_windows) = mac.retransmit_config::<SeqRng>(&mut rng);
+        let (second, second_windows) = mac.retransmit_config::<SeqRng>(&mut rng, None);
 
         // Each attempt goes through the normal channel selection, so the
         // retransmission hops to another channel at the same data rate, and

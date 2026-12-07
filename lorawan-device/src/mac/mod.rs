@@ -12,6 +12,7 @@ use crate::{
 use heapless::Vec;
 use lora_modulation::Modulation;
 use lorawan::maccommands::SerializableMacCommand;
+use lorawan::packet_length::phy::mac::fhdr::FOPTS_MAX_LEN;
 use lorawan::parser::DevAddr;
 use lorawan::types::DR;
 
@@ -271,12 +272,16 @@ impl Mac {
         let (mut tx_config, tx_channel) =
             self.region.create_tx_config(rng, join_datarate, &Frame::Join, None);
         tx_config.adjust_power(self.board_eirp.max_power, self.board_eirp.antenna_gain);
+        // The wait is the greatest of the band budget, the join-phase
+        // budget (TS001 Table 56) and the retry interval.
+        let band = self.region.duty_cycle_band(tx_config.rf.frequency);
         let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, JOIN_REQUEST_LEN);
-        if let Some(remaining_ms) = self
-            .scheduler
-            .join_wait_ms(toa_ms, now_ms)
+        if let Some(remaining_ms) = band
+            .and_then(|b| self.scheduler.band_wait_ms(b, toa_ms, now_ms))
+            .max(self.scheduler.join_wait_ms(toa_ms, now_ms))
             .max(self.scheduler.join_retry_wait_ms(rng, now_ms))
         {
+            debug!("join backoff: {} ms remaining (toa {} ms)", remaining_ms, toa_ms);
             self.region.restore_selection();
             return Err(Error::DutyCycleBackoff { remaining_ms });
         }
@@ -333,9 +338,30 @@ impl Mac {
         rng: &mut RNG,
         buf: &mut RadioBuffer<N>,
         send_data: &SendData<'_>,
+        now_ms: Option<u64>,
     ) -> Result<(radio::TxConfig, RxWindows, FcntUp)> {
         let max_mac_payload_len =
             self.region.get_max_payload_length(self.configuration.data_rate, false, false);
+        // The duty-cycle check runs before the frame is prepared: a refusal
+        // consumes no FCntUp and no walk step, so the uplink can be retried
+        // as-is.
+        self.region.snapshot_selection();
+
+        let (tx_config, rx_windows) = self.tx_config_and_windows(rng, now_ms);
+        let band = self.region.duty_cycle_band(tx_config.rf.frequency);
+        // A pending package answer replaces the application data, so
+        // estimate whichever frame is actually sent.
+        let toa_ms = match self.scheduler.pending_package_answer_len() {
+            Some(len) => frame_airtime_ms(&tx_config.rf.modulation, (13 + len).min(255) as u8),
+            None => self.estimate_uplink_airtime_ms(send_data, &tx_config.rf.modulation),
+        };
+        if let Some(remaining_ms) =
+            band.and_then(|b| self.scheduler.band_wait_ms(b, toa_ms, now_ms))
+        {
+            debug!("duty-cycle backoff: {} ms remaining (toa {} ms)", remaining_ms, toa_ms);
+            self.region.restore_selection();
+            return Err(Error::DutyCycleBackoff { remaining_ms });
+        }
         // A pending package answer is sent on this uplink, in the order of
         // priority, replacing the application uplink:
         // - certification on FPort 224
@@ -346,7 +372,6 @@ impl Mac {
                 let (fcnt, _) = self.prepare_frame::<N>(&answer, buf, max_mac_payload_len)?;
                 // The requested data is not sent.
                 self.payload_dropped = !send_data.data.is_empty();
-                let (tx_config, rx_windows) = self.tx_config_and_windows(rng);
                 Ok((tx_config, rx_windows, fcnt))
             }
             None => {
@@ -354,9 +379,39 @@ impl Mac {
                 let (fcnt, payload_dropped) =
                     self.prepare_frame::<N>(send_data, buf, max_mac_payload_len)?;
                 self.payload_dropped = payload_dropped;
-                let (tx_config, rx_windows) = self.tx_config_and_windows(rng);
                 Ok((tx_config, rx_windows, fcnt))
             }
+        }
+    }
+
+    /// The queued uplink MAC command bytes (empty when not joined).
+    fn pending_mac_commands(&self) -> &[u8] {
+        match &self.state {
+            State::Joined(session) => session.uplink.mac_commands(),
+            _ => &[],
+        }
+    }
+
+    /// Estimate the airtime (ms) of the uplink about to be prepared.
+    fn estimate_uplink_airtime_ms(&self, send_data: &SendData<'_>, modulation: &Modulation) -> u32 {
+        let len = Self::estimated_frame_len(send_data.data.len(), self.pending_mac_commands());
+        let ms = frame_airtime_ms(modulation, len.min(255) as u8);
+        debug!("uplink airtime estimate: {} bytes -> {} ms", len.min(255), ms);
+        ms
+    }
+
+    /// The number of bytes the prepared uplink frame occupies on air.
+    fn estimated_frame_len(data_len: usize, mac_commands: &[u8]) -> usize {
+        let fopts_len = mac_commands.len().min(FOPTS_MAX_LEN);
+        if data_len > 0 {
+            // MHDR + FHDR (incl. FOpts) + FPort + data + MIC.
+            13 + fopts_len + data_len
+        } else if !mac_commands.is_empty() {
+            // MHDR + FHDR + FPort(0) + FRMPayload + MIC.
+            13 + mac_commands.len()
+        } else {
+            // MHDR + FHDR + MIC.
+            12
         }
     }
 
@@ -446,8 +501,9 @@ impl Mac {
     pub(crate) fn retransmit_config<RNG: RngCore>(
         &mut self,
         rng: &mut RNG,
+        now_ms: Option<u64>,
     ) -> (radio::TxConfig, RxWindows) {
-        self.tx_config_and_windows(rng)
+        self.tx_config_and_windows(rng, now_ms)
     }
 
     /// Channel selection, TX power, and RX windows for the next data
@@ -456,9 +512,15 @@ impl Mac {
     fn tx_config_and_windows<RNG: RngCore>(
         &mut self,
         rng: &mut RNG,
+        now_ms: Option<u64>,
     ) -> (radio::TxConfig, RxWindows) {
-        let (mut tx_config, tx_channel) =
-            self.region.create_tx_config(rng, self.configuration.data_rate, &Frame::Data, None);
+        let band_free = |band: &region::DutyCycleBand| self.scheduler.band_available(band, now_ms);
+        let (mut tx_config, tx_channel) = self.region.create_tx_config(
+            rng,
+            self.configuration.data_rate,
+            &Frame::Data,
+            Some(&band_free),
+        );
         tx_config.adjust_power(
             self.configuration.tx_power.unwrap_or(self.board_eirp.max_power),
             self.board_eirp.antenna_gain,
@@ -509,7 +571,7 @@ impl Mac {
     ) -> Result<(radio::TxConfig, RxWindows, FcntUp)> {
         // No requested data: the pending package answer is sent instead.
         let empty = SendData { fport: 0, data: &[], confirmed: false };
-        self.send::<RNG, N>(rng, buf, &empty)
+        self.send::<RNG, N>(rng, buf, &empty, None)
     }
 
     pub(crate) fn get_rx_delay(&self, frame: &Frame, window: &Window) -> u32 {

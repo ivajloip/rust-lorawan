@@ -620,6 +620,10 @@ impl Configuration {
         mut_region_dispatch!(self, restore_selection)
     }
 
+    pub(crate) fn duty_cycle_band(&self, freq_hz: u32) -> Option<&DutyCycleBand> {
+        region_dispatch!(self, duty_cycle_band, freq_hz)
+    }
+
     pub(crate) fn reset(&mut self) {
         mut_region_dispatch!(self, reset)
     }

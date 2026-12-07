@@ -592,6 +592,7 @@ where
             &mut self.rng,
             &mut self.radio_buffer,
             &SendData { data, fport, confirmed },
+            self.timer.now_ms().await,
         ) {
             Ok(v) => v,
             // The FCntUp counter is full, no further uplink can be prepared.
@@ -637,7 +638,9 @@ where
                 match response {
                     // NbTrans: the MAC will resend this frame with the same FCntUp
                     mac::Response::Retransmit => {
-                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(&mut self.rng);
+                        (tx_config, rx_windows) = self
+                            .mac
+                            .retransmit_config::<G>(&mut self.rng, self.timer.now_ms().await);
                     }
                     // Every repetition of a confirmed frame waits RETRANSMIT_TIMEOUT.
                     mac::Response::RetransmitConfirmed => {
@@ -651,7 +654,9 @@ where
                         if let Some(response) = self.retransmit_wait(timeout_ms).await? {
                             break response;
                         }
-                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(&mut self.rng);
+                        (tx_config, rx_windows) = self
+                            .mac
+                            .retransmit_config::<G>(&mut self.rng, self.timer.now_ms().await);
                     }
                     // A certification reset dropped the session mid-cycle.
                     mac::Response::NoUpdate => break mac::Response::NoUpdate,
@@ -683,12 +688,16 @@ where
                 return Ok(reported.unwrap_or(mac::Response::NoUpdate));
             }
             let empty = SendData { data: &[], fport: 0, confirmed: false };
-            let (forced_tx, forced_rx, _fcnt_up) =
-                match self.mac.send::<G, N>(&mut self.rng, &mut self.radio_buffer, &empty) {
-                    Err(mac::Error::SessionExpired) => return Ok(mac::Response::SessionExpired),
-                    Err(e) => return Err(e.into()),
-                    Ok(v) => v,
-                };
+            let (forced_tx, forced_rx, _fcnt_up) = match self.mac.send::<G, N>(
+                &mut self.rng,
+                &mut self.radio_buffer,
+                &empty,
+                self.timer.now_ms().await,
+            ) {
+                Err(mac::Error::SessionExpired) => return Ok(mac::Response::SessionExpired),
+                Err(e) => return Err(e.into()),
+                Ok(v) => v,
+            };
             self.retransmit_buffer.clear();
             self.retransmit_buffer.extend_from_slice(self.radio_buffer.as_ref_for_read()).unwrap();
             (tx_config, rx_windows) = (forced_tx, forced_rx);
@@ -1131,14 +1140,18 @@ where
             // Handle pending ACKs or staged package answers as regular uplinks
             if self.mac.has_pending_immediate_ack() || self.mac.has_pending_package_answer() {
                 let empty = SendData { data: &[], fport: 0, confirmed: false };
-                let (tx_config, rx_windows, _fcnt_up) =
-                    match self.mac.send::<G, N>(&mut self.rng, &mut self.radio_buffer, &empty) {
-                        Err(mac::Error::SessionExpired) => {
-                            return Ok(ListenResponse::SessionExpired);
-                        }
-                        Err(e) => return Err(e.into()),
-                        Ok(v) => v,
-                    };
+                let (tx_config, rx_windows, _fcnt_up) = match self.mac.send::<G, N>(
+                    &mut self.rng,
+                    &mut self.radio_buffer,
+                    &empty,
+                    self.timer.now_ms().await,
+                ) {
+                    Err(mac::Error::SessionExpired) => {
+                        return Ok(ListenResponse::SessionExpired);
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(v) => v,
+                };
                 self.retransmit_buffer.clear();
                 self.retransmit_buffer
                     .extend_from_slice(self.radio_buffer.as_ref_for_read())

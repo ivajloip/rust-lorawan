@@ -181,7 +181,7 @@ impl Idle {
                 IntermediateResponse::EarlyReturn(Err(Error::RadioEventWhileIdle.into()))
             }
             Event::SendDataRequest(send_data) => {
-                let tx_config = mac.send::<RNG, N>(rng, buf, &send_data);
+                let tx_config = mac.send::<RNG, N>(rng, buf, &send_data, None);
                 match tx_config {
                     Err(mac::Error::SessionExpired) => {
                         IntermediateResponse::EarlyReturn(Ok(Response::SessionExpired))
@@ -207,7 +207,9 @@ impl Idle {
                 match radio.handle_event(event) {
                     Ok(response) => {
                         // The nb device has no clock or measured airtime, so
-                        // the frame estimate is what gets accounted.
+                        // the frame estimate is what gets accounted. The
+                        // ledgers are mostly unused: without a clock the
+                        // application handles the duty cycle.
                         let toa_ms =
                             frame_airtime_ms(&tx_config.rf.modulation, frame_len.min(255) as u8);
                         match frame {
@@ -516,7 +518,7 @@ impl WaitingForRx {
                 // Re-run the normal channel selection so retransmissions hop
                 // frequencies as usual; the frame itself (and its FCntUp) is
                 // unchanged.
-                let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng);
+                let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng, None);
                 let frame_len = retransmit_buf.as_ref_for_read().len();
                 let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
                 match radio.handle_event(event) {
@@ -662,7 +664,7 @@ impl WaitingForRetransmitTimeout {
                 RetransmitTimeoutAction::NoAck => (State::Idle(Idle), Ok(Response::NoAck)),
                 RetransmitTimeoutAction::Retransmit(frame, fcnt_up) => {
                     // Re-select the channel; the frame itself is unchanged.
-                    let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng);
+                    let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng, None);
                     let frame_len = retransmit_buf.as_ref_for_read().len();
                     let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
                     match radio.handle_event(event) {

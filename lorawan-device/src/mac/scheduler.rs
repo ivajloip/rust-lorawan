@@ -30,7 +30,6 @@ const HOUR_MS: u64 = 3_600_000;
 const JOIN_PHASE_CAP_MS: u32 = 36_000;
 // Then 0.01 % per 24 h day.
 const JOIN_DAY_CAP_MS: u32 = 8_700;
-
 /// Join-cycle state (TS001 §7): airtime of the current Table 56 phase and
 /// the retransmission interval of a failed attempt.
 #[derive(Debug)]
@@ -105,7 +104,6 @@ impl Scheduler {
             multicast_setup: None,
         }
     }
-
     /// Stage a certification answer, replacing a previously staged one.
     #[cfg(feature = "certification")]
     pub(crate) fn stage_certification(&mut self, answer: heapless::Vec<u8, 256>) {
@@ -134,6 +132,19 @@ impl Scheduler {
         false
     }
 
+    /// The payload length of the pending package answer, if any.
+    pub(crate) fn pending_package_answer_len(&self) -> Option<usize> {
+        #[cfg(feature = "certification")]
+        if let Some(data) = &self.certification {
+            return Some(data.len());
+        }
+        #[cfg(feature = "multicast")]
+        if let Some(data) = &self.multicast_setup {
+            return Some(data.len());
+        }
+        None
+    }
+
     /// Take the staged certification answer, if any.
     #[cfg(feature = "certification")]
     pub(crate) fn take_due_certification(&mut self) -> Option<heapless::Vec<u8, 256>> {
@@ -157,6 +168,17 @@ impl Scheduler {
         if let Some(join) = self.join.as_mut() {
             join.clear_retry();
         }
+    }
+
+    /// How long to wait (ms) before `toa_ms` more airtime fits the band budget.
+    pub(crate) fn band_wait_ms(
+        &mut self,
+        _band: &crate::region::DutyCycleBand,
+        _toa_ms: u32,
+        _now_ms: Option<u64>,
+    ) -> Option<u32> {
+        debug!("TODO: band_wait_ms: not enforced yet");
+        None
     }
 
     /// Account the airtime of an attempted Join-Request, creating the ledger on first use.
@@ -188,6 +210,15 @@ impl Scheduler {
             return None;
         }
         Some((JoinBudget::phase_end(t0, phase) - now) as u32)
+    }
+    /// Whether any more airtime fits the band budget of `band`.
+    pub(crate) fn band_available(
+        &self,
+        _band: &crate::region::DutyCycleBand,
+        _now_ms: Option<u64>,
+    ) -> bool {
+        debug!("TODO: band_available: not enforced yet");
+        true
     }
 
     /// Join completed: the join-cycle state is done.
