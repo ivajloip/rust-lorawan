@@ -28,7 +28,6 @@ pub(crate) struct Scheduler {
 /// The most duty-cycle bands of any region (EU868).
 // TODO: use a feature-based const sized to the selected regions.
 pub(crate) const MAX_BANDS: usize = 7;
-/// The duty-cycle window: 1 hour.
 const HOUR_MS: u64 = 3_600_000;
 
 // TS001 §7 Table 56:
@@ -37,11 +36,15 @@ const JOIN_PHASE_CAP_MS: u32 = 36_000;
 // Then 0.01 % per 24 h day.
 const JOIN_DAY_CAP_MS: u32 = 8_700;
 /// The regional airtime ledger of one duty-cycle band: the airtime since the
-/// current 1-hour window started. The window rolls over on the clock.
+/// current window started (1 hour).
+///
+/// The window rolls over on the clock.
 #[derive(Debug, Clone, Copy)]
 struct BandBudget {
     freq_min: u32,
     freq_max: u32,
+    /// The maximum average duty cycle, in 0.1 % units.
+    regulation: u16,
     /// The start of the current window. `None` while no clock has been seen.
     window_start: Option<u64>,
     /// The airtime accrued in the current window.
@@ -50,7 +53,18 @@ struct BandBudget {
 
 impl BandBudget {
     fn new(band: &crate::region::DutyCycleBand, now_ms: Option<u64>) -> Self {
-        Self { freq_min: band.freq_min, freq_max: band.freq_max, window_start: now_ms, toa_ms: 0 }
+        Self {
+            freq_min: band.freq_min,
+            freq_max: band.freq_max,
+            regulation: band.regulation,
+            window_start: now_ms,
+            toa_ms: 0,
+        }
+    }
+
+    /// The airtime allowed per window.
+    fn allowed_ms(&self) -> u32 {
+        (HOUR_MS as u32) / self.regulation as u32
     }
 
     /// Roll the window over when the clock shows the hour has passed.
@@ -238,15 +252,31 @@ impl Scheduler {
         slot.toa_ms = slot.toa_ms.saturating_add(toa_ms);
     }
 
-    /// How long to wait (ms) before `toa_ms` more airtime fits the band budget.
+    /// How long to wait (ms) before `toa_ms` more airtime fits the band
+    /// budget.
+    ///
+    /// `None` means the transmission may start now.
     pub(crate) fn band_wait_ms(
         &mut self,
-        _band: &crate::region::DutyCycleBand,
-        _toa_ms: u32,
-        _now_ms: Option<u64>,
+        band: &crate::region::DutyCycleBand,
+        toa_ms: u32,
+        now_ms: Option<u64>,
     ) -> Option<u32> {
-        debug!("TODO: band_wait_ms: not enforced yet");
-        None
+        // Without a clock the application handles the duty cycle.
+        let Some(now) = now_ms else {
+            return None;
+        };
+        let index = self.bands.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
+        })?;
+        let slot = self.bands[index].as_mut().unwrap();
+        slot.credit(Some(now));
+        if slot.toa_ms.saturating_add(toa_ms) <= slot.allowed_ms() {
+            return None;
+        }
+        // Wait until the window rolls over.
+        slot.window_start.map(|start| (start + HOUR_MS - now) as u32)
     }
 
     /// Account the airtime of an attempted Join-Request, creating the ledger on first use.
@@ -408,6 +438,12 @@ mod test {
         assert!(scheduler.take_due_multicast_setup().is_none());
     }
 
+    use crate::region::DutyCycleBand;
+
+    fn band(freq: u32, regulation: u16) -> DutyCycleBand {
+        DutyCycleBand { freq_min: freq, freq_max: freq + 1, regulation }
+    }
+
     const HOUR: u64 = 3_600_000;
 
     #[test]
@@ -416,6 +452,49 @@ mod test {
         scheduler.account_join_budget(1_000, Some(0)); // t0 = 0
         // Hour 10 is still phase 1: the 36 s cap applies, not the 8.7 s day cap.
         assert_eq!(scheduler.join_wait_ms(30_000, Some(10 * HOUR)), None);
+    }
+
+    #[test]
+    fn band_budget_allows_airtime_within_the_window() {
+        let mut scheduler = Scheduler::new();
+        let b = band(1, 100); // 1 %: 36_000 ms per hour
+        scheduler.account_band(&b, 1_000, Some(0));
+        assert_eq!(scheduler.band_wait_ms(&b, 1_000, Some(0)), None);
+        assert_eq!(scheduler.band_wait_ms(&b, 35_000, Some(0)), None);
+        assert!(scheduler.band_wait_ms(&b, 36_001, Some(0)).is_some());
+    }
+
+    #[test]
+    fn the_airtime_is_zero_again_an_hour_after_the_window_started() {
+        let mut scheduler = Scheduler::new();
+        let b = band(1, 1000); // 0.1 %: 3_600 ms per hour
+        scheduler.account_band(&b, 3_000, Some(1_000));
+        assert_eq!(scheduler.band_toa_ms(&b), Some(3_000));
+        assert_eq!(scheduler.band_wait_ms(&b, 3_000, Some(1_000)), Some(3_600_000));
+        // An hour later the window rolls over and the airtime is 0 again.
+        assert_eq!(scheduler.band_wait_ms(&b, 3_000, Some(1_000 + HOUR)), None);
+        assert_eq!(scheduler.band_toa_ms(&b), Some(0));
+    }
+
+    #[test]
+    fn band_budget_is_not_enforced_without_a_clock() {
+        let mut scheduler = Scheduler::new();
+        let b = band(1, 1000); // 0.1 %: 3_600 ms per hour
+        scheduler.account_band(&b, 3_000, None);
+        // Nothing is refused without a clock, not even an oversized uplink.
+        assert_eq!(scheduler.band_wait_ms(&b, 1_000, None), None);
+        assert_eq!(scheduler.band_wait_ms(&b, 10_000, None), None);
+        assert_eq!(scheduler.band_toa_ms(&b), Some(3_000));
+    }
+
+    #[test]
+    fn band_budgets_are_kept_separate_per_band() {
+        let mut scheduler = Scheduler::new();
+        let b1 = band(1, 1000);
+        let b2 = band(100, 1000);
+        scheduler.account_band(&b1, 3_000, Some(0));
+        assert_eq!(scheduler.band_wait_ms(&b2, 3_000, Some(0)), None);
+        assert!(scheduler.band_wait_ms(&b1, 1_000, Some(0)).is_some());
     }
 
     #[test]
@@ -483,10 +562,13 @@ mod test {
     }
 
     #[test]
-    fn the_join_ledger_survives_a_session_reset() {
+    fn the_duty_cycle_ledgers_survive_a_session_reset() {
         let mut scheduler = Scheduler::new();
+        let b = band(1, 1000);
+        scheduler.account_band(&b, 3_500, Some(0));
         scheduler.account_join_budget(35_000, Some(0));
         scheduler.reset();
+        assert!(scheduler.band_wait_ms(&b, 200, Some(0)).is_some());
         assert!(scheduler.join_wait_ms(2_000, Some(0)).is_some());
     }
 

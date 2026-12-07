@@ -1340,6 +1340,46 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "certification", feature = "region-eu868"))]
+    fn the_duty_cycle_check_accounts_for_the_pending_package_answer_airtime() {
+        use crate::nvm::PersistentIdentity;
+        let mut mac = eu868_mac();
+        mac.set_identity(PersistentIdentity::default());
+        mac.set_session(session());
+
+        // Nearly exhaust the shared 1 % band of the three default channels.
+        let band = *mac.region.duty_cycle_band(868_100_000).unwrap();
+        mac.scheduler.account_band(&band, 34_500, Some(0));
+
+        // The small uplink fits.
+        let mut buf: RadioBuffer<256> = RadioBuffer::new();
+        mac.send::<_, 256>(
+            &mut SeqRng(0),
+            &mut buf,
+            &SendData { data: &[], fport: 1, confirmed: false },
+            Some(1_000),
+        )
+        .unwrap();
+
+        // A staged certification answer replaces the data and no longer fits.
+        let mut answer = heapless::Vec::<u8, 256>::new();
+        for i in 0..200u8 {
+            answer.push(i).unwrap();
+        }
+        mac.scheduler.stage_certification(answer);
+        let mut buf: RadioBuffer<256> = RadioBuffer::new();
+        let err = mac
+            .send::<_, 256>(
+                &mut SeqRng(0),
+                &mut buf,
+                &SendData { data: &[], fport: 1, confirmed: false },
+                Some(1_000),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::mac::Error::DutyCycleBackoff { .. }));
+    }
+
+    #[test]
     fn link_adr_req_zero_nb_trans_restores_default() {
         let mut mac = eu868_mac();
         mac.set_session(session());
