@@ -21,8 +21,8 @@ pub struct AS923Region<const DEFAULT_RX2: u32, const O: u32>;
 /// - DR0-DR7
 pub(crate) const SUPPORTED_SETS: [u16; 2] = [0x003F, 0x00FF];
 
-// AS923 band per ARIB STD-T108 (RP002-1.0.4 §2.10).
-// 915-928 MHz, ≤ 1 %.
+// AS923 band per RP002-1.0.4 §2.10.
+// 915-928 MHz, ≤ 1 % (default channels, Tables 55 and 56).
 const BANDS: [DutyCycleBand; 1] =
     [DutyCycleBand { freq_min: 915_000_000, freq_max: 928_000_000, regulation: 100 }];
 const _: () = assert!(BANDS.len() <= crate::mac::scheduler::MAX_BANDS);
