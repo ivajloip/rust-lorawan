@@ -346,6 +346,14 @@ impl Mac {
         send_data: &SendData<'_>,
         now_ms: Option<u64>,
     ) -> Result<(radio::TxConfig, RxWindows, FcntUp)> {
+        // Check whether device is joined and session isn't expired
+        match &self.state {
+            State::Unjoined | State::Otaa(_) => return Err(Error::NotJoined),
+            State::Joined(session) if session.fcnt_up_exhausted() => {
+                return Err(Error::SessionExpired);
+            }
+            State::Joined(_) => {}
+        }
         let max_mac_payload_len =
             self.region.get_max_payload_length(self.configuration.data_rate, false, false);
         // The duty-cycle check runs before the frame is prepared: a refusal

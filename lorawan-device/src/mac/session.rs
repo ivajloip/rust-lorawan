@@ -155,7 +155,7 @@ impl Session {
     }
 
     /// The FCntUp counter is full: no further uplink can be prepared.
-    fn fcnt_up_exhausted(&self) -> bool {
+    pub(crate) fn fcnt_up_exhausted(&self) -> bool {
         self.fcnt_up == 0xFFFF_FFFF
     }
 
@@ -912,6 +912,27 @@ mod tests {
             let est = Mac::estimated_frame_len(data_len, &cmds);
             assert_eq!(est, actual, "data_len={data_len} cmds={n_cmds} fport={fport}");
         }
+    }
+
+    #[test]
+    fn send_reports_the_session_state_before_the_band_wait() {
+        let mut mac = eu868_mac();
+        // Exhaust the band so a wait is due.
+        let band = *mac.region.duty_cycle_band(868_100_000).unwrap();
+        mac.scheduler.account_band(&band, 36_000, Some(0));
+        let send = SendData { data: &[0u8], fport: 1, confirmed: false };
+
+        // Unjoined.
+        let mut buf: RadioBuffer<256> = RadioBuffer::new();
+        let err = mac.send::<_, 256>(&mut SeqRng(0), &mut buf, &send, Some(1_000)).unwrap_err();
+        assert!(matches!(err, crate::mac::Error::NotJoined));
+
+        // Expired session.
+        mac.set_session(session());
+        mac.get_session_mut().unwrap().fcnt_up = u32::MAX;
+        let mut buf: RadioBuffer<256> = RadioBuffer::new();
+        let err = mac.send::<_, 256>(&mut SeqRng(0), &mut buf, &send, Some(1_000)).unwrap_err();
+        assert!(matches!(err, crate::mac::Error::SessionExpired));
     }
 
     #[test]
