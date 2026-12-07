@@ -35,8 +35,8 @@ const BANDS: [DutyCycleBand; 3] = [
     DutyCycleBand { freq_min: 864_000_000, freq_max: 865_000_000, regulation: 1000 },
     // 866-868 MHz, ≤ 1 %
     DutyCycleBand { freq_min: 866_000_000, freq_max: 868_000_000, regulation: 100 },
-    // 868.7-869.2 MHz, ≤ 10 %
-    DutyCycleBand { freq_min: 868_700_000, freq_max: 869_200_000, regulation: 10 },
+    // 868.7-869.2 MHz, ≤ 1 % (RP002-1.0.4 Table 87)
+    DutyCycleBand { freq_min: 868_700_000, freq_max: 869_200_000, regulation: 100 },
 ];
 const _: () = assert!(BANDS.len() <= crate::mac::scheduler::MAX_BANDS);
 
