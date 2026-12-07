@@ -165,6 +165,11 @@ pub(crate) trait ChannelRegion {
         out
     }
 
+    fn duty_cycle_bands() -> &'static [DutyCycleBand] {
+        debug!("TODO: duty_cycle_bands: not implemented yet");
+        &[]
+    }
+
     fn get_max_payload_length(datarate: DR, repeater_compatible: bool, dwell_time: bool) -> u8 {
         let Some(Some(dr)) = Self::datarates().get(datarate as usize) else {
             return 0;
@@ -297,6 +302,24 @@ impl State {
             Self::US915(_) => Region::US915,
         }
     }
+}
+
+/// A duty-cycled sub-band of the region (ETSI or other regulatory limits).
+/// A frequency is governed by the first band it falls into (first match
+/// wins).
+/// Uncovered frequencies are unrestricted.
+///
+/// `regulation` is the maximum average transmit duty cycle in 0.1 % units:
+///  - 1000 = 0.1 %,
+///  - 100 = 1 %,
+///  - 10 = 10 %.
+///
+/// The span is half-open, `[freq_min, freq_max)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DutyCycleBand {
+    pub(crate) freq_min: u32,
+    pub(crate) freq_max: u32,
+    pub(crate) regulation: u16,
 }
 
 /// This datarate type is used internally for defining the modulation and payload limits per
@@ -534,8 +557,9 @@ impl Configuration {
         rng: &mut RNG,
         datarate: DR,
         frame: &Frame,
+        band_free: Option<&dyn Fn(&DutyCycleBand) -> bool>,
     ) -> (TxConfig, TxChannel) {
-        let tx_channel = self.select_tx_channel(rng, datarate, frame);
+        let tx_channel = self.select_tx_channel(rng, datarate, frame, band_free);
         let tx_config = TxConfig {
             // We can do this safely, as default output power will be positive
             pw: self.check_tx_power(0).unwrap().unwrap() as i8,
@@ -583,8 +607,9 @@ impl Configuration {
         rng: &mut RNG,
         datarate: DR,
         frame: &Frame,
+        band_free: Option<&dyn Fn(&DutyCycleBand) -> bool>,
     ) -> TxChannel {
-        mut_region_dispatch!(self, select_tx_channel, rng, datarate, frame)
+        mut_region_dispatch!(self, select_tx_channel, rng, datarate, frame, band_free)
     }
 
     pub(crate) fn snapshot_selection(&mut self) {
@@ -797,10 +822,12 @@ pub(crate) trait RegionHandler {
         rng: &mut RNG,
         datarate: DR,
         frame: &Frame,
+        band_free: Option<&dyn Fn(&DutyCycleBand) -> bool>,
     ) -> TxChannel;
 
     fn snapshot_selection(&mut self);
     fn restore_selection(&mut self);
+    fn duty_cycle_band(&self, freq_hz: u32) -> Option<&DutyCycleBand>;
 
     fn get_rx_datarate(&self, datarate: DR, rx1_dr_offset: u8, window: &Window) -> DR;
     fn get_rx2_frequency(&self) -> u32;
@@ -1255,7 +1282,7 @@ mod tests {
         let mut rng = CyclingRng(0);
         let mut seen = [None; 5];
         for packet in 0..5 {
-            let (tx, _) = config.create_tx_config(&mut rng, DR::_0, &Frame::Data);
+            let (tx, _) = config.create_tx_config(&mut rng, DR::_0, &Frame::Data, None);
             assert!(
                 !seen.contains(&Some(tx.rf.frequency)),
                 "all enabled channels must be used before reuse (packet {packet})"

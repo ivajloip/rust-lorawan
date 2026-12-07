@@ -211,6 +211,7 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
         rng: &mut RNG,
         datarate: DR,
         frame: &Frame,
+        _band_free: Option<&dyn Fn(&DutyCycleBand) -> bool>,
     ) -> TxChannel {
         let (dr, channel) = match frame {
             Frame::Join => {
@@ -295,6 +296,10 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
         (self.frequency_valid)(freq)
     }
 
+    fn duty_cycle_band(&self, _freq_hz: u32) -> Option<&DutyCycleBand> {
+        None
+    }
+
     fn snapshot_selection(&mut self) {
         self.join_snapshot = Some(self.join_channels.clone());
     }
@@ -362,9 +367,12 @@ mod tests {
         let mut config = Configuration::new(Region::US915);
         let mut rng = ZeroRng;
         config.snapshot_selection();
-        let advanced = config.select_tx_channel(&mut rng, DR::_0, &Frame::Join).frequency;
+        let advanced = config.select_tx_channel(&mut rng, DR::_0, &Frame::Join, None).frequency;
         // The refusal rolls the selection back to the snapshot.
         config.restore_selection();
-        assert_eq!(config.select_tx_channel(&mut rng, DR::_0, &Frame::Join).frequency, advanced);
+        assert_eq!(
+            config.select_tx_channel(&mut rng, DR::_0, &Frame::Join, None).frequency,
+            advanced
+        );
     }
 }

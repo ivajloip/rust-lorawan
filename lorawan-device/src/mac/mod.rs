@@ -269,7 +269,7 @@ impl Mac {
         // Refusal must not consume a channel-walk step.
         self.region.snapshot_selection();
         let (mut tx_config, tx_channel) =
-            self.region.create_tx_config(rng, join_datarate, &Frame::Join);
+            self.region.create_tx_config(rng, join_datarate, &Frame::Join, None);
         tx_config.adjust_power(self.board_eirp.max_power, self.board_eirp.antenna_gain);
         let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, JOIN_REQUEST_LEN);
         if let Some(remaining_ms) = self
@@ -458,7 +458,7 @@ impl Mac {
         rng: &mut RNG,
     ) -> (radio::TxConfig, RxWindows) {
         let (mut tx_config, tx_channel) =
-            self.region.create_tx_config(rng, self.configuration.data_rate, &Frame::Data);
+            self.region.create_tx_config(rng, self.configuration.data_rate, &Frame::Data, None);
         tx_config.adjust_power(
             self.configuration.tx_power.unwrap_or(self.board_eirp.max_power),
             self.board_eirp.antenna_gain,
