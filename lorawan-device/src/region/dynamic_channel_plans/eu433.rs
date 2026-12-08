@@ -1,4 +1,4 @@
-/// EU433 region support (MHz)
+/// EU433 region support (433.05..434.79 MHz)
 ///
 /// EU433 end-devices SHALL support one of the two following data rate options:
 /// 1. DR0 to DR5 (minimum set supported for certification)
