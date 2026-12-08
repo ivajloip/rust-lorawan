@@ -336,6 +336,21 @@ impl Mac {
         }
     }
 
+    /// How long to wait (ms) before `toa_ms` of airtime on the band of
+    /// `tx_config` fits its budget.
+    ///
+    /// `None` means the transmission may start now.
+    pub(crate) fn duty_cycle_wait_ms(
+        &mut self,
+        tx_config: &radio::TxConfig,
+        toa_ms: u32,
+        now_ms: Option<u64>,
+    ) -> Option<u32> {
+        self.region
+            .duty_cycle_band(tx_config.rf.frequency)
+            .and_then(|band| self.scheduler.band_wait_ms(band, toa_ms, now_ms))
+    }
+
     /// Prepare the radio buffer for transmitting a data frame and provide the radio configuration
     /// for the transmission. Returns an error if the device is not joined.
     pub(crate) fn send<RNG: RngCore, const N: usize>(
@@ -791,6 +806,19 @@ impl Mac {
                 response
             }
             State::Unjoined => Response::NoUpdate,
+        }
+    }
+
+    /// Stop the current uplink's retransmissions as an exhausted NbTrans
+    /// would: the frame is finalized and the terminal response reported.
+    pub(crate) fn end_retransmissions(&mut self) -> Response {
+        match &mut self.state {
+            State::Joined(session) => session.finalize_frame(
+                &mut self.configuration,
+                &mut self.region,
+                self.modulation_support,
+            ),
+            State::Otaa(_) | State::Unjoined => Response::NoUpdate,
         }
     }
 

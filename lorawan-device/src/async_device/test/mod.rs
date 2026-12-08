@@ -496,6 +496,44 @@ fn set_datarate_accepts_supported_datarate() {
     assert_eq!(device.set_datarate(DR::_12), Err(SetDatarateError::UnsupportedDataRate));
 }
 
+/// Leave the default band room for exactly one 16-byte transmission.
+fn exhaust_the_default_band(device: &mut Device) {
+    let mut rng = rand::rngs::OsRng;
+    let (tx_config, _rx) = device.mac.retransmit_config(&mut rng, Some(0));
+    let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, 16);
+    let band = device.mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap();
+    let allowed_ms = 3_600_000 / u32::from(band.regulation);
+    device.mac.account_uplink(&tx_config, allowed_ms - toa_ms, Some(0));
+}
+
+/// A retry that no longer fits the band budget must not go on air:
+/// the cycle ends with the terminal response.
+#[tokio::test]
+async fn retransmissions_stop_when_the_band_budget_is_exhausted() {
+    let (radio, timer, mut device) = util::session_with_region(EU868::new_eu868().into());
+    device.mac.configuration.nb_trans = 3;
+    exhaust_the_default_band(&mut device);
+
+    let mut net = Net::new(radio, timer, device).await;
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::none()).await;
+    r.expect_rx_complete();
+    assert_eq!(r.uplinks().len(), 1, "the band budget must stop the retransmissions");
+}
+
+/// A retry of a confirmed frame that no longer fits the band budget
+/// ends the cycle with the NoAck.
+#[tokio::test]
+async fn a_stopped_confirmed_retransmission_reports_no_ack() {
+    let (radio, timer, mut device) = util::session_with_region(EU868::new_eu868().into());
+    device.mac.configuration.nb_trans = 3;
+    exhaust_the_default_band(&mut device);
+
+    let mut net = Net::new(radio, timer, device).await;
+    let r = net.exchange(&[1, 2, 3], 3, true, ExchangeAction::none()).await;
+    r.expect_no_ack();
+    assert_eq!(r.uplinks().len(), 1, "the band budget must stop the retransmissions");
+}
+
 /// Frame `0xFFFF_FFFE` is not the final counter value: it must still honor
 /// `NbTrans` retransmissions and complete normally before `0xFFFF_FFFF`
 /// expires the session.

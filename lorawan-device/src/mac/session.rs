@@ -391,7 +391,7 @@ impl Session {
     /// - reset the repetition counter
     /// - advance the ADR bookkeeping
     /// - produce the terminal response
-    fn finalize_frame(
+    pub(crate) fn finalize_frame(
         &mut self,
         configuration: &mut super::Configuration,
         region: &mut region::Configuration,
