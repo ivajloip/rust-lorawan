@@ -1162,25 +1162,35 @@ where
             // Handle pending ACKs or staged package answers as regular uplinks
             if self.mac.has_pending_immediate_ack() || self.mac.has_pending_package_answer() {
                 let empty = SendData { data: &[], fport: 0, confirmed: false };
-                let (tx_config, rx_windows, _fcnt_up) = match self.mac.send::<G, N>(
+                match self.mac.send::<G, N>(
                     &mut self.rng,
                     &mut self.radio_buffer,
                     &empty,
                     self.timer.now_ms().await,
                 ) {
+                    Ok((tx_config, rx_windows, _fcnt_up)) => {
+                        self.retransmit_buffer.clear();
+                        self.retransmit_buffer
+                            .extend_from_slice(self.radio_buffer.as_ref_for_read())
+                            .unwrap();
+                        // A downlink received in the ACK's own windows is queued for
+                        // [`take_downlink`](Self::take_downlink).
+                        let _ = self.run_uplink_cycle(tx_config, rx_windows).await?;
+                    }
+                    // The band budget cannot fit it yet: skip the forced
+                    // uplink and let the ACK or answer go out on a later
+                    // uplink, keeping the application's downlink response.
+                    Err(mac::Error::DutyCycleBackoff { remaining_ms }) => {
+                        debug!(
+                            "duty-cycle backoff: {} ms remaining, deferring the forced uplink",
+                            remaining_ms
+                        );
+                    }
                     Err(mac::Error::SessionExpired) => {
                         return Ok(ListenResponse::SessionExpired);
                     }
                     Err(e) => return Err(e.into()),
-                    Ok(v) => v,
-                };
-                self.retransmit_buffer.clear();
-                self.retransmit_buffer
-                    .extend_from_slice(self.radio_buffer.as_ref_for_read())
-                    .unwrap();
-                // A downlink received in the ACK's own windows is queued for
-                // [`take_downlink`](Self::take_downlink).
-                let _ = self.run_uplink_cycle(tx_config, rx_windows).await?;
+                }
             }
             let Some(response) = response else {
                 continue;

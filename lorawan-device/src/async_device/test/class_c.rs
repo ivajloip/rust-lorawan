@@ -1,5 +1,5 @@
 use super::net::{ExchangeAction, Net, Pkt};
-use super::util;
+use super::{exhaust_the_default_band, util};
 
 /// An application downlink on FPort 3, as the network sends it in RXC.
 fn class_c_downlink() -> Pkt {
@@ -76,6 +76,20 @@ async fn test_class_c_async_down() {
     let r = net.listen(vec![class_c_downlink()]).await;
     r.expect_downlink_received();
     let _ = net.device().take_downlink().unwrap();
+}
+
+/// A confirmed downlink's ACK that no longer fits the band budget stays
+/// pending: the listen returns the downlink response.
+#[tokio::test]
+async fn test_class_c_ack_deferred_by_band_budget() {
+    let mut net = util::setup_with_session_class_c_eu868().await;
+    exhaust_the_default_band(net.device());
+    let r = net.listen(vec![class_c_downlink().confirmed()]).await;
+    r.expect_downlink_received();
+    let device = net.device();
+    assert!(device.mac.has_pending_immediate_ack(), "the ACK must stay pending");
+    let downlink = device.take_downlink().unwrap();
+    assert_eq!(downlink.data, [1, 2, 3]);
 }
 
 /// `listen()` requires the runtime class C flag: the radio is only set up
