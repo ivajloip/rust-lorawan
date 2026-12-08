@@ -894,7 +894,7 @@ mod tests {
     use lorawan::parser::{
         DataFrameType, DecryptedDataPayload, DevAddr, EncryptedDataPayload, FrmPayload,
     };
-    use lorawan::types::{ChannelMask, DR};
+    use lorawan::types::{ChannelMask, DR, DataRateRange};
     use rand_core::RngCore;
 
     fn uplink_fctrl(session: &mut Session, mac: &Mac) -> lorawan::parser::FCtrl {
@@ -946,6 +946,38 @@ mod tests {
             let actual = buf.as_ref_for_read().len();
             let est = Mac::estimated_frame_len(fport, data_len, &cmds, 255);
             assert_eq!(est, actual, "data_len={data_len} cmds={n_cmds} fport={fport}");
+        }
+    }
+
+    /// An EU868 session with one more channel in band L (865-868 MHz),
+    /// next to the three default channels of band M (868.0-868.6 MHz).
+    fn eu868_mac_with_a_band_l_channel() -> Mac {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        let dr = Some(DataRateRange::new_range(DR::_0, DR::_5));
+        assert_eq!(
+            mac.region.handle_new_channel(3, 867_100_000, dr, ModulationSupport::LORA),
+            (true, true)
+        );
+        mac
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_band_too_full_for_the_frame_is_skipped() {
+        let send = SendData { data: &[0u8; 10], fport: 1, confirmed: false };
+        // Whatever channel the selection would start from.
+        for seed in 0..32 {
+            let mut mac = eu868_mac_with_a_band_l_channel();
+            // Band M has 40 ms left: less than the frame needs.
+            let band_m = *mac.region.duty_cycle_band(868_100_000).unwrap();
+            mac.scheduler.account_band(&band_m, 36_000 - 40, Some(0));
+
+            let mut buf: RadioBuffer<256> = RadioBuffer::new();
+            let (tx_config, _, _) = mac
+                .send::<_, 256>(&mut SeqRng(seed), &mut buf, &send, Some(1_000))
+                .expect("band L is free");
+            assert_eq!(tx_config.rf.frequency, 867_100_000);
         }
     }
 
