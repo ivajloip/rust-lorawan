@@ -384,6 +384,19 @@ impl Session {
             };
         }
 
+        self.finalize_frame(configuration, region, support)
+    }
+
+    /// Finalize the current frame without further retransmissions:
+    /// - reset the repetition counter
+    /// - advance the ADR bookkeeping
+    /// - produce the terminal response
+    fn finalize_frame(
+        &mut self,
+        configuration: &mut super::Configuration,
+        region: &mut region::Configuration,
+        support: ModulationSupport,
+    ) -> Response {
         self.retransmissions = 0;
         // ADRACKCnt counts uplink frames, not transmissions: it advances
         // once per completed frame.
