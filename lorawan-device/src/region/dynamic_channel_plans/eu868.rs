@@ -1,4 +1,4 @@
-/// EU688 region support (863..870 MHz)
+/// EU868 region support (863..870 MHz)
 ///
 /// EU863-870 end-devices SHALL support one of the three following data rate options:
 /// 1. DR0 to DR5 (minimum set supported for certification)
