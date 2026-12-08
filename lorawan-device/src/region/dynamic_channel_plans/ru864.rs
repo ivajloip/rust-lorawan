@@ -32,11 +32,23 @@ pub(crate) const SUPPORTED_SETS: [u16; 2] = [0x003F, 0x00FF];
 // Uncovered frequencies are unrestricted (no global band).
 const BANDS: [DutyCycleBand; 3] = [
     // 864-865 MHz, ≤ 0.1 %
-    DutyCycleBand { freq_min: 864_000_000, freq_max: 865_000_000, regulation: 1000 },
+    DutyCycleBand {
+        freq_min: 864_000_000,
+        freq_max: 865_000_000,
+        regulation: BandDuty::ZeroOnePercent,
+    },
     // 866-868 MHz, ≤ 1 %
-    DutyCycleBand { freq_min: 866_000_000, freq_max: 868_000_000, regulation: 100 },
+    DutyCycleBand {
+        freq_min: 866_000_000,
+        freq_max: 868_000_000,
+        regulation: BandDuty::OnePercent,
+    },
     // 868.7-869.2 MHz, ≤ 1 % (RP002-1.0.4 Table 87)
-    DutyCycleBand { freq_min: 868_700_000, freq_max: 869_200_000, regulation: 100 },
+    DutyCycleBand {
+        freq_min: 868_700_000,
+        freq_max: 869_200_000,
+        regulation: BandDuty::OnePercent,
+    },
 ];
 const _: () = assert!(BANDS.len() <= crate::mac::scheduler::MAX_BANDS);
 

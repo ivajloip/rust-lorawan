@@ -308,17 +308,36 @@ impl State {
 /// wins).
 /// Uncovered frequencies are unrestricted.
 ///
-/// `regulation` is the maximum average transmit duty cycle in 0.1 % units:
-///  - 1000 = 0.1 %,
-///  - 100 = 1 %,
-///  - 10 = 10 %.
-///
 /// The span is half-open, `[freq_min, freq_max)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DutyCycleBand {
     pub(crate) freq_min: u32,
     pub(crate) freq_max: u32,
-    pub(crate) regulation: u16,
+    /// The maximum average transmit duty cycle of the band.
+    pub(crate) regulation: BandDuty,
+}
+
+/// The maximum average transmit duty cycle, as set by a regulation.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BandDuty {
+    /// 0.1 %
+    ZeroOnePercent,
+    /// 1 %
+    OnePercent,
+    /// 10 %
+    TenPercent,
+}
+
+impl BandDuty {
+    /// The airtime the duty cycle allows per hour, in ms.
+    pub(crate) fn allowed_ms(self) -> u32 {
+        match self {
+            BandDuty::ZeroOnePercent => 3_600,
+            BandDuty::OnePercent => 36_000,
+            BandDuty::TenPercent => 360_000,
+        }
+    }
 }
 
 /// This datarate type is used internally for defining the modulation and payload limits per
@@ -1110,17 +1129,17 @@ mod tests {
     fn test_duty_cycle_band_eu868() {
         let r = Configuration::new(Region::EU868);
         // ETSI sub-bands
-        assert_eq!(r.duty_cycle_band(863_500_000).unwrap().regulation, 1000);
-        assert_eq!(r.duty_cycle_band(868_100_000).unwrap().regulation, 100);
-        assert_eq!(r.duty_cycle_band(868_500_000).unwrap().regulation, 100);
-        assert_eq!(r.duty_cycle_band(869_000_000).unwrap().regulation, 1000);
+        assert_eq!(r.duty_cycle_band(863_500_000).unwrap().regulation, BandDuty::ZeroOnePercent);
+        assert_eq!(r.duty_cycle_band(868_100_000).unwrap().regulation, BandDuty::OnePercent);
+        assert_eq!(r.duty_cycle_band(868_500_000).unwrap().regulation, BandDuty::OnePercent);
+        assert_eq!(r.duty_cycle_band(869_000_000).unwrap().regulation, BandDuty::ZeroOnePercent);
         // the RX2 frequency 869.525 is in the 10 % band
-        assert_eq!(r.duty_cycle_band(869_525_000).unwrap().regulation, 10);
-        assert_eq!(r.duty_cycle_band(869_900_000).unwrap().regulation, 100);
+        assert_eq!(r.duty_cycle_band(869_525_000).unwrap().regulation, BandDuty::TenPercent);
+        assert_eq!(r.duty_cycle_band(869_900_000).unwrap().regulation, BandDuty::OnePercent);
         // uncovered gaps fall to the global band
-        assert_eq!(r.duty_cycle_band(868_650_000).unwrap().regulation, 1000);
-        assert_eq!(r.duty_cycle_band(869_300_000).unwrap().regulation, 1000);
-        assert_eq!(r.duty_cycle_band(869_675_000).unwrap().regulation, 1000);
+        assert_eq!(r.duty_cycle_band(868_650_000).unwrap().regulation, BandDuty::ZeroOnePercent);
+        assert_eq!(r.duty_cycle_band(869_300_000).unwrap().regulation, BandDuty::ZeroOnePercent);
+        assert_eq!(r.duty_cycle_band(869_675_000).unwrap().regulation, BandDuty::ZeroOnePercent);
         // outside the band table: no duty cycle tracked, but restrictions
         // are (hopefully) handled by other means
         assert!(r.duty_cycle_band(871_000_000).is_none());

@@ -502,7 +502,7 @@ fn exhaust_the_default_band(device: &mut Device) {
     let (tx_config, _rx) = device.mac.retransmit_config(&mut rng, Some(0));
     let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, 16);
     let band = device.mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap();
-    let allowed_ms = 3_600_000 / u32::from(band.regulation);
+    let allowed_ms = band.regulation.allowed_ms();
     device.mac.account_uplink(&tx_config, allowed_ms - toa_ms, Some(0));
 }
 

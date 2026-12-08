@@ -10,6 +10,7 @@
 /// Answers are sent right away, in priority order, as their own uplink. If
 /// one is still pending when the application sends data, it replaces the
 /// data.
+use crate::region::BandDuty;
 use rand_core::RngCore;
 
 pub(crate) struct Scheduler {
@@ -43,8 +44,8 @@ const JOIN_DAY_CAP_MS: u32 = 8_700;
 struct BandBudget {
     freq_min: u32,
     freq_max: u32,
-    /// The maximum average duty cycle, in 0.1 % units.
-    regulation: u16,
+    /// The maximum average duty cycle of the band.
+    dutycycle: BandDuty,
     /// The start of the current window. `None` while no clock has been seen.
     window_start: Option<u64>,
     /// The airtime accrued in the current window.
@@ -56,7 +57,7 @@ impl BandBudget {
         Self {
             freq_min: band.freq_min,
             freq_max: band.freq_max,
-            regulation: band.regulation,
+            dutycycle: band.regulation,
             window_start: now_ms,
             toa_ms: 0,
         }
@@ -64,7 +65,7 @@ impl BandBudget {
 
     /// The airtime allowed per window.
     fn allowed_ms(&self) -> u32 {
-        (HOUR_MS as u32) / self.regulation as u32
+        self.dutycycle.allowed_ms()
     }
 
     /// Roll the window over when the clock shows the hour has passed.
@@ -453,9 +454,9 @@ mod test {
         assert!(scheduler.take_due_multicast_setup().is_none());
     }
 
-    use crate::region::DutyCycleBand;
+    use crate::region::{BandDuty, DutyCycleBand};
 
-    fn band(freq: u32, regulation: u16) -> DutyCycleBand {
+    fn band(freq: u32, regulation: BandDuty) -> DutyCycleBand {
         DutyCycleBand { freq_min: freq, freq_max: freq + 1, regulation }
     }
 
@@ -472,7 +473,7 @@ mod test {
     #[test]
     fn band_budget_allows_airtime_within_the_window() {
         let mut scheduler = Scheduler::new();
-        let b = band(1, 100); // 1 %: 36_000 ms per hour
+        let b = band(1, BandDuty::OnePercent); // 1 %: 36_000 ms per hour
         scheduler.account_band(&b, 1_000, Some(0));
         assert_eq!(scheduler.band_wait_ms(&b, 1_000, Some(0)), None);
         assert_eq!(scheduler.band_wait_ms(&b, 35_000, Some(0)), None);
@@ -482,7 +483,7 @@ mod test {
     #[test]
     fn the_airtime_is_zero_again_an_hour_after_the_window_started() {
         let mut scheduler = Scheduler::new();
-        let b = band(1, 1000); // 0.1 %: 3_600 ms per hour
+        let b = band(1, BandDuty::ZeroOnePercent); // 0.1 %: 3_600 ms per hour
         scheduler.account_band(&b, 3_000, Some(1_000));
         assert_eq!(scheduler.band_toa_ms(&b), Some(3_000));
         assert_eq!(scheduler.band_wait_ms(&b, 3_000, Some(1_000)), Some(3_600_000));
@@ -494,7 +495,7 @@ mod test {
     #[test]
     fn band_budget_is_not_enforced_without_a_clock() {
         let mut scheduler = Scheduler::new();
-        let b = band(1, 1000); // 0.1 %: 3_600 ms per hour
+        let b = band(1, BandDuty::ZeroOnePercent); // 0.1 %: 3_600 ms per hour
         scheduler.account_band(&b, 3_000, None);
         // Nothing is refused without a clock, not even an oversized uplink.
         assert_eq!(scheduler.band_wait_ms(&b, 1_000, None), None);
@@ -505,7 +506,7 @@ mod test {
     #[test]
     fn an_exhausted_band_remains_available_without_a_clock() {
         let mut scheduler = Scheduler::new();
-        let b = band(1, 1000); // 0.1 %: 3_600 ms per hour
+        let b = band(1, BandDuty::ZeroOnePercent); // 0.1 %: 3_600 ms per hour
         scheduler.account_band(&b, 3_600, Some(0));
         // With a clock the exhausted band is unavailable.
         assert!(!scheduler.band_available(&b, Some(0)));
@@ -516,8 +517,8 @@ mod test {
     #[test]
     fn band_budgets_are_kept_separate_per_band() {
         let mut scheduler = Scheduler::new();
-        let b1 = band(1, 1000);
-        let b2 = band(100, 1000);
+        let b1 = band(1, BandDuty::ZeroOnePercent);
+        let b2 = band(100, BandDuty::ZeroOnePercent);
         scheduler.account_band(&b1, 3_000, Some(0));
         assert_eq!(scheduler.band_wait_ms(&b2, 3_000, Some(0)), None);
         assert!(scheduler.band_wait_ms(&b1, 1_000, Some(0)).is_some());
@@ -590,7 +591,7 @@ mod test {
     #[test]
     fn the_duty_cycle_ledgers_survive_a_session_reset() {
         let mut scheduler = Scheduler::new();
-        let b = band(1, 1000);
+        let b = band(1, BandDuty::ZeroOnePercent);
         scheduler.account_band(&b, 3_500, Some(0));
         scheduler.account_join_budget(35_000, Some(0));
         scheduler.reset();
