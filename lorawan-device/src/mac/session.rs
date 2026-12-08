@@ -969,7 +969,7 @@ mod tests {
         for seed in 0..32 {
             let mut mac = eu868_mac_with_a_band_l_channel();
             // Band M has 40 ms left: less than the frame needs.
-            let band_m = *mac.region.duty_cycle_band(868_100_000).unwrap();
+            let band_m = mac.region.duty_cycle_band(868_100_000).unwrap().clone();
             mac.scheduler.account_band(&band_m, 36_000 - 40, Some(0));
 
             let mut buf: RadioBuffer<256> = RadioBuffer::new();
@@ -988,8 +988,8 @@ mod tests {
             let mut mac = eu868_mac_with_a_band_l_channel();
             // Both bands are full. At minute 56, band L's window ends in 4
             // minutes and band M's in 59.
-            let band_l = *mac.region.duty_cycle_band(867_100_000).unwrap();
-            let band_m = *mac.region.duty_cycle_band(868_100_000).unwrap();
+            let band_l = mac.region.duty_cycle_band(867_100_000).unwrap().clone();
+            let band_m = mac.region.duty_cycle_band(868_100_000).unwrap().clone();
             mac.scheduler.account_band(&band_l, 36_000, Some(0));
             mac.scheduler.account_band(&band_m, 36_000, Some(55 * 60_000));
 
@@ -1005,7 +1005,7 @@ mod tests {
     fn send_reports_the_session_state_before_the_band_wait() {
         let mut mac = eu868_mac();
         // Exhaust the band so a wait is due.
-        let band = *mac.region.duty_cycle_band(868_100_000).unwrap();
+        let band = mac.region.duty_cycle_band(868_100_000).unwrap().clone();
         mac.scheduler.account_band(&band, 36_000, Some(0));
         let send = SendData { data: &[0u8], fport: 1, confirmed: false };
 
@@ -1456,7 +1456,7 @@ mod tests {
         mac.set_session(session());
 
         // Nearly exhaust the shared 1 % band of the three default channels.
-        let band = *mac.region.duty_cycle_band(868_100_000).unwrap();
+        let band = mac.region.duty_cycle_band(868_100_000).unwrap().clone();
         mac.scheduler.account_band(&band, 34_500, Some(0));
 
         // The small uplink fits.
@@ -2031,7 +2031,7 @@ mod tests {
         let rf =
             RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
         let tx_config = TxConfig { pw: 14, rf };
-        let band = *mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap();
+        let band = mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap().clone();
         mac.account_uplink(&tx_config, 36_000, Some(0));
         assert_eq!(mac.scheduler.band_toa_ms(&band), Some(36_000));
     }
@@ -2044,7 +2044,7 @@ mod tests {
         let rf =
             RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
         let tx_config = TxConfig { pw: 14, rf };
-        let band = *mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap();
+        let band = mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap().clone();
         let join_toa = frame_airtime_ms(&tx_config.rf.modulation, JOIN_REQUEST_LEN);
         mac.account_join(&tx_config, Some(0));
         assert_eq!(mac.scheduler.band_toa_ms(&band), Some(join_toa));

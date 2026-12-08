@@ -307,12 +307,10 @@ impl State {
 /// A frequency is governed by the first band it falls into (first match
 /// wins).
 /// Uncovered frequencies are unrestricted.
-///
-/// The span is half-open, `[freq_min, freq_max)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DutyCycleBand {
-    pub(crate) freq_min: u32,
-    pub(crate) freq_max: u32,
+    /// The half-open frequency span `[start, end)` of the band.
+    pub(crate) freq_range: core::ops::Range<u32>,
     /// The maximum average transmit duty cycle of the band.
     pub(crate) regulation: BandDuty,
 }

@@ -329,7 +329,7 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
     }
 
     fn duty_cycle_band(&self, freq_hz: u32) -> Option<&DutyCycleBand> {
-        R::duty_cycle_bands().iter().find(|band| (band.freq_min..band.freq_max).contains(&freq_hz))
+        R::duty_cycle_bands().iter().find(|band| band.freq_range.contains(&freq_hz))
     }
 
     fn shortest_band_wait(
@@ -666,7 +666,7 @@ mod tests {
         );
 
         // Band M (868.0-868.6 MHz) is exhausted.
-        let band_free = |band: &DutyCycleBand| band.freq_min != 868_000_000;
+        let band_free = |band: &DutyCycleBand| band.freq_range.start != 868_000_000;
         let mut rng = ZeroRng;
         let (tx, _) = config.create_tx_config(&mut rng, DR::_5, &Frame::Data, Some(&band_free));
 

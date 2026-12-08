@@ -55,8 +55,8 @@ struct BandBudget {
 impl BandBudget {
     fn new(band: &crate::region::DutyCycleBand, now_ms: Option<u64>) -> Self {
         Self {
-            freq_min: band.freq_min,
-            freq_max: band.freq_max,
+            freq_min: band.freq_range.start,
+            freq_max: band.freq_range.end,
             dutycycle: band.regulation,
             window_start: now_ms,
             toa_ms: 0,
@@ -242,8 +242,9 @@ impl Scheduler {
             .bands
             .iter()
             .position(|slot| {
-                slot.as_ref()
-                    .is_some_and(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
+                slot.as_ref().is_some_and(|b| {
+                    b.freq_min == band.freq_range.start && b.freq_max == band.freq_range.end
+                })
             })
             .or_else(|| self.bands.iter().position(|slot| slot.is_none()))
             .expect("a free band slot");
@@ -281,7 +282,7 @@ impl Scheduler {
         self.bands
             .iter()
             .flatten()
-            .find(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)?
+            .find(|b| b.freq_min == band.freq_range.start && b.freq_max == band.freq_range.end)?
             .wait_ms(toa_ms, now)
     }
 
@@ -331,7 +332,7 @@ impl Scheduler {
         self.bands
             .iter()
             .flatten()
-            .find(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
+            .find(|b| b.freq_min == band.freq_range.start && b.freq_max == band.freq_range.end)
             .map(|b| b.toa_ms)
     }
 
@@ -447,7 +448,7 @@ mod test {
     use crate::region::{BandDuty, DutyCycleBand};
 
     fn band(freq: u32, regulation: BandDuty) -> DutyCycleBand {
-        DutyCycleBand { freq_min: freq, freq_max: freq + 1, regulation }
+        DutyCycleBand { freq_range: freq..freq + 1, regulation }
     }
 
     const HOUR: u64 = 3_600_000;
