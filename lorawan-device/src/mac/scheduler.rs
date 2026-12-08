@@ -263,9 +263,7 @@ impl Scheduler {
         now_ms: Option<u64>,
     ) -> Option<u32> {
         // Without a clock the application handles the duty cycle.
-        let Some(now) = now_ms else {
-            return None;
-        };
+        let now = now_ms?;
         let index = self.bands.iter().position(|slot| {
             slot.as_ref()
                 .is_some_and(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
