@@ -15,7 +15,7 @@ pub(crate) type EU868 = DynamicChannelPlan<EU868Region>;
 pub struct EU868Region;
 
 fn eu868_freq_check(f: u32) -> bool {
-    (863_000_000..=870_000_000).contains(&f)
+    (863_000_000..870_000_000).contains(&f)
 }
 
 impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {

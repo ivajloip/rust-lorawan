@@ -58,7 +58,7 @@ impl US915 {
 }
 
 fn us915_default_freq(f: u32) -> bool {
-    (902_000_000..=928_000_000).contains(&f)
+    (902_000_000..928_000_000).contains(&f)
 }
 
 impl Default for US915 {

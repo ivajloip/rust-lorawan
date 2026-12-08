@@ -14,7 +14,7 @@ pub(crate) type EU433 = DynamicChannelPlan<EU433Region>;
 pub struct EU433Region;
 
 fn eu433_freq_check(f: u32) -> bool {
-    (433_050_000..=434_790_000).contains(&f)
+    (433_050_000..434_790_000).contains(&f)
 }
 
 impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {

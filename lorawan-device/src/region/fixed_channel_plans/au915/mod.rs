@@ -56,7 +56,7 @@ impl AU915 {
 }
 
 fn au915_default_freq(f: u32) -> bool {
-    (915_000_000..=928_000_000).contains(&f)
+    (915_000_000..928_000_000).contains(&f)
 }
 
 impl Default for AU915 {
