@@ -13,7 +13,7 @@ pub(crate) type IN865 = DynamicChannelPlan<IN865Region>;
 pub struct IN865Region;
 
 fn in865_freq_check(f: u32) -> bool {
-    (865_000_000..=867_000_000).contains(&f)
+    (865_000_000..867_000_000).contains(&f)
 }
 
 impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {

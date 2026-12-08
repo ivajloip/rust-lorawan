@@ -42,11 +42,11 @@ impl<const DEFAULT_RX2: u32, const OFFSET: u32> ChannelRegion for AS923Region<DE
 }
 
 fn as924_generic_freq_check(f: u32) -> bool {
-    (915_000_000..=928_000_000).contains(&f)
+    (915_000_000..928_000_000).contains(&f)
 }
 
 fn as924_4_freq_check(f: u32) -> bool {
-    (917_000_000..=920_000_000).contains(&f)
+    (917_000_000..920_000_000).contains(&f)
 }
 
 impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {

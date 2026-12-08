@@ -406,7 +406,7 @@ mod tests {
     use lorawan::parser::Frequency;
     use rand_core::RngCore;
 
-    // A valid EU868 channel frequency (863..=870 MHz), used to reach the indexing paths.
+    // A valid EU868 channel frequency (863..870 MHz), used to reach the indexing paths.
     const VALID_FREQ: u32 = 868_100_000;
     const VALID_INDEX: u8 = 5;
 

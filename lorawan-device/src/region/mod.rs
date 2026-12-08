@@ -1081,7 +1081,7 @@ mod tests {
         let r = Configuration::new(Region::EU868);
         assert!(r.frequency_valid(863_000_000));
         assert!(r.frequency_valid(868_000_000));
-        assert!(r.frequency_valid(870_000_000));
+        assert!(!r.frequency_valid(870_000_000));
 
         assert!(!r.frequency_valid(862_900_000));
         assert!(!r.frequency_valid(870_000_001));
@@ -1135,7 +1135,7 @@ mod tests {
         let r = Configuration::new(Region::RU864);
         assert!(r.frequency_valid(864_000_000));
         assert!(r.frequency_valid(868_900_000));
-        assert!(r.frequency_valid(870_000_000));
+        assert!(!r.frequency_valid(870_000_000));
 
         assert!(!r.frequency_valid(863_900_000));
         assert!(!r.frequency_valid(870_000_001));
@@ -1173,7 +1173,7 @@ mod tests {
     fn test_fixed_au915_frequency_range() {
         let r = Configuration::new(Region::AU915);
         assert!(r.frequency_valid(915_000_000));
-        assert!(r.frequency_valid(928_000_000));
+        assert!(!r.frequency_valid(928_000_000));
 
         assert!(!r.frequency_valid(902_900_000));
         assert!(!r.frequency_valid(930_000_001));
@@ -1288,7 +1288,7 @@ mod tests {
         let r = Configuration::new(Region::US915);
         assert!(r.frequency_valid(902_000_000));
         assert!(r.frequency_valid(915_000_000));
-        assert!(r.frequency_valid(928_000_000));
+        assert!(!r.frequency_valid(928_000_000));
 
         assert!(!r.frequency_valid(901_900_000));
         assert!(!r.frequency_valid(928_000_001));
