@@ -332,6 +332,21 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
         R::duty_cycle_bands().iter().find(|band| (band.freq_min..band.freq_max).contains(&freq_hz))
     }
 
+    fn shortest_band_wait(
+        &self,
+        datarate: DR,
+        wait: &dyn Fn(&DutyCycleBand) -> Option<u32>,
+    ) -> Option<u32> {
+        let eligible = self.eligible_data_channels(datarate);
+        self.channels
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| eligible & (1u128 << index) != 0)
+            .filter_map(|(_, channel)| channel.as_ref())
+            .filter_map(|channel| self.duty_cycle_band(channel.ul_frequency()).and_then(wait))
+            .min()
+    }
+
     fn snapshot_selection(&mut self) {
         self.selection_snapshot =
             Some((self.data_channel_selector.clone(), self.join_channel_selector.clone()));

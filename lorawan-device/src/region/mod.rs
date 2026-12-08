@@ -642,6 +642,16 @@ impl Configuration {
         region_dispatch!(self, duty_cycle_band, freq_hz)
     }
 
+    /// The shortest wait `wait` reports among the duty-cycle bands of the
+    /// channels usable at `datarate`.
+    pub(crate) fn shortest_band_wait(
+        &self,
+        datarate: DR,
+        wait: &dyn Fn(&DutyCycleBand) -> Option<u32>,
+    ) -> Option<u32> {
+        region_dispatch!(self, shortest_band_wait, datarate, wait)
+    }
+
     pub(crate) fn reset(&mut self) {
         mut_region_dispatch!(self, reset)
     }
@@ -850,6 +860,11 @@ pub(crate) trait RegionHandler {
     fn snapshot_selection(&mut self);
     fn restore_selection(&mut self);
     fn duty_cycle_band(&self, freq_hz: u32) -> Option<&DutyCycleBand>;
+    fn shortest_band_wait(
+        &self,
+        datarate: DR,
+        wait: &dyn Fn(&DutyCycleBand) -> Option<u32>,
+    ) -> Option<u32>;
 
     fn get_rx_datarate(&self, datarate: DR, rx1_dr_offset: u8, window: &Window) -> DR;
     fn get_rx2_frequency(&self) -> u32;

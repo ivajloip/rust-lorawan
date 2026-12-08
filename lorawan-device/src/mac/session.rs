@@ -981,7 +981,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
     fn a_refused_uplink_reports_the_shortest_band_wait() {
         let send = SendData { data: &[0u8; 10], fport: 1, confirmed: false };
         // Whatever channel the selection lands on.

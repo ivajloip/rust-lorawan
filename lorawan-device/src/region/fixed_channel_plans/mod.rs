@@ -300,6 +300,14 @@ impl<F: FixedChannelRegion> RegionHandler for FixedChannelPlan<F> {
         None
     }
 
+    fn shortest_band_wait(
+        &self,
+        _datarate: DR,
+        _wait: &dyn Fn(&DutyCycleBand) -> Option<u32>,
+    ) -> Option<u32> {
+        None
+    }
+
     fn snapshot_selection(&mut self) {
         self.join_snapshot = Some(self.join_channels.clone());
     }

@@ -393,9 +393,15 @@ impl Mac {
         debug!("uplink airtime estimate: {} bytes -> {} ms", frame_len.min(255), toa_ms);
         let (tx_config, rx_windows) = self.tx_config_and_windows(rng, toa_ms, now_ms);
         let band = self.region.duty_cycle_band(tx_config.rf.frequency);
-        if let Some(remaining_ms) =
-            band.and_then(|b| self.scheduler.band_wait_ms(b, toa_ms, now_ms))
-        {
+        if let Some(wait_ms) = band.and_then(|b| self.scheduler.band_wait_ms(b, toa_ms, now_ms)) {
+            // The selection skips the bands the frame does not fit in, so
+            // none has room: the uplink can go out when the first one does.
+            let remaining_ms = self
+                .region
+                .shortest_band_wait(self.configuration.data_rate, &|b| {
+                    self.scheduler.band_wait_ms(b, toa_ms, now_ms)
+                })
+                .map_or(wait_ms, |shortest| shortest.min(wait_ms));
             debug!("duty-cycle backoff: {} ms remaining (toa {} ms)", remaining_ms, toa_ms);
             self.region.restore_selection();
             return Err(Error::DutyCycleBackoff { remaining_ms });
