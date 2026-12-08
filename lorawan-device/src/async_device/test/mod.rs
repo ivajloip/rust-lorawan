@@ -499,7 +499,7 @@ fn set_datarate_accepts_supported_datarate() {
 /// Leave the default band room for exactly one 16-byte transmission.
 fn exhaust_the_default_band(device: &mut Device) {
     let mut rng = rand::rngs::OsRng;
-    let (tx_config, _rx) = device.mac.retransmit_config(&mut rng, Some(0));
+    let (tx_config, _rx) = device.mac.retransmit_config(&mut rng, 16, Some(0));
     let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, 16);
     let band = device.mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap();
     let allowed_ms = band.regulation.allowed_ms();

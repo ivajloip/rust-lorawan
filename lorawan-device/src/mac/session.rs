@@ -963,7 +963,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
     fn a_band_too_full_for_the_frame_is_skipped() {
         let send = SendData { data: &[0u8; 10], fport: 1, confirmed: false };
         // Whatever channel the selection would start from.
@@ -1712,7 +1711,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        let (second, second_windows) = mac.retransmit_config::<SeqRng>(&mut rng, None);
+        let (second, second_windows) =
+            mac.retransmit_config::<SeqRng>(&mut rng, tx.as_ref_for_read().len(), None);
 
         // Each attempt goes through the normal channel selection, so the
         // retransmission hops to another channel at the same data rate, and

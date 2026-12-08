@@ -628,7 +628,8 @@ where
             let cycle = loop {
                 // Transmit the (possibly replaced) frame
                 let frame = self.retransmit_buffer.as_ref_for_read();
-                let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, frame.len().min(255) as u8);
+                let frame_len = frame.len();
+                let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, frame_len.min(255) as u8);
                 self.radio.tx(tx_config, frame).await.map_err(Error::Radio)?;
                 self.mac.account_uplink(&tx_config, toa_ms, self.timer.now_ms().await);
 
@@ -638,9 +639,11 @@ where
                 match response {
                     // NbTrans: the MAC will resend this frame with the same FCntUp
                     mac::Response::Retransmit => {
-                        (tx_config, rx_windows) = self
-                            .mac
-                            .retransmit_config::<G>(&mut self.rng, self.timer.now_ms().await);
+                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(
+                            &mut self.rng,
+                            frame_len,
+                            self.timer.now_ms().await,
+                        );
                     }
                     // Every repetition of a confirmed frame waits RETRANSMIT_TIMEOUT.
                     mac::Response::RetransmitConfirmed => {
@@ -654,9 +657,11 @@ where
                         if let Some(response) = self.retransmit_wait(timeout_ms).await? {
                             break response;
                         }
-                        (tx_config, rx_windows) = self
-                            .mac
-                            .retransmit_config::<G>(&mut self.rng, self.timer.now_ms().await);
+                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(
+                            &mut self.rng,
+                            frame_len,
+                            self.timer.now_ms().await,
+                        );
                     }
                     // A certification reset dropped the session mid-cycle.
                     mac::Response::NoUpdate => break mac::Response::NoUpdate,

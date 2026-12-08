@@ -315,13 +315,14 @@ impl Scheduler {
         }
         Some((JoinBudget::phase_end(t0, phase) - now) as u32)
     }
-    /// Whether any more airtime fits the band budget of `band`.
+    /// Whether `toa_ms` more airtime fits the band budget of `band`.
     pub(crate) fn band_available(
         &self,
         band: &crate::region::DutyCycleBand,
+        toa_ms: u32,
         now_ms: Option<u64>,
     ) -> bool {
-        self.band_wait_ms(band, 1, now_ms).is_none()
+        self.band_wait_ms(band, toa_ms, now_ms).is_none()
     }
 
     /// The airtime accrued in the ledger of `band`.
@@ -499,9 +500,9 @@ mod test {
         let b = band(1, BandDuty::ZeroOnePercent); // 0.1 %: 3_600 ms per hour
         scheduler.account_band(&b, 3_600, Some(0));
         // With a clock the exhausted band is unavailable.
-        assert!(!scheduler.band_available(&b, Some(0)));
+        assert!(!scheduler.band_available(&b, 1, Some(0)));
         // Without a clock the application handles the duty cycle.
-        assert!(scheduler.band_available(&b, None));
+        assert!(scheduler.band_available(&b, 1, None));
     }
 
     #[test]

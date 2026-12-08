@@ -375,27 +375,24 @@ impl Mac {
         // as-is.
         self.region.snapshot_selection();
 
-        let (tx_config, rx_windows) = self.tx_config_and_windows(rng, now_ms);
-        let band = self.region.duty_cycle_band(tx_config.rf.frequency);
         // A pending package answer replaces the application data, so
         // estimate whichever frame is actually sent. Any non-zero FPort
         // gives the same length.
-        let toa_ms = match self.scheduler.pending_package_answer_len() {
+        let frame_len = match self.scheduler.pending_package_answer_len() {
             Some(len) => {
-                let frame_len = Self::estimated_frame_len(
-                    1,
-                    len,
-                    self.pending_mac_commands(),
-                    max_mac_payload_len,
-                );
-                frame_airtime_ms(&tx_config.rf.modulation, frame_len.min(255) as u8)
+                Self::estimated_frame_len(1, len, self.pending_mac_commands(), max_mac_payload_len)
             }
-            None => self.estimate_uplink_airtime_ms(
-                send_data,
-                &tx_config.rf.modulation,
+            None => Self::estimated_frame_len(
+                send_data.fport,
+                send_data.data.len(),
+                self.pending_mac_commands(),
                 max_mac_payload_len,
             ),
         };
+        let toa_ms = self.data_airtime_ms(frame_len);
+        debug!("uplink airtime estimate: {} bytes -> {} ms", frame_len.min(255), toa_ms);
+        let (tx_config, rx_windows) = self.tx_config_and_windows(rng, toa_ms, now_ms);
+        let band = self.region.duty_cycle_band(tx_config.rf.frequency);
         if let Some(remaining_ms) =
             band.and_then(|b| self.scheduler.band_wait_ms(b, toa_ms, now_ms))
         {
@@ -433,22 +430,15 @@ impl Mac {
         }
     }
 
-    /// Estimate the airtime (ms) of the uplink about to be prepared.
-    fn estimate_uplink_airtime_ms(
-        &self,
-        send_data: &SendData<'_>,
-        modulation: &Modulation,
-        max_mac_payload_len: u8,
-    ) -> u32 {
-        let len = Self::estimated_frame_len(
-            send_data.fport,
-            send_data.data.len(),
-            self.pending_mac_commands(),
-            max_mac_payload_len,
-        );
-        let ms = frame_airtime_ms(modulation, len.min(255) as u8);
-        debug!("uplink airtime estimate: {} bytes -> {} ms", len.min(255), ms);
-        ms
+    /// The airtime (ms) of a `frame_len` byte frame at the configured data
+    /// rate, which is the rate of every data uplink in the regions that
+    /// have duty-cycle bands.
+    fn data_airtime_ms(&self, frame_len: usize) -> u32 {
+        let datarate = self
+            .region
+            .get_datarate(self.configuration.data_rate as u8)
+            .expect("the data rate is in the region's table");
+        frame_airtime_ms(&datarate.modulation, frame_len.min(255) as u8)
     }
 
     /// The number of bytes the prepared uplink frame occupies on air,
@@ -559,9 +549,11 @@ impl Mac {
     pub(crate) fn retransmit_config<RNG: RngCore>(
         &mut self,
         rng: &mut RNG,
+        frame_len: usize,
         now_ms: Option<u64>,
     ) -> (radio::TxConfig, RxWindows) {
-        self.tx_config_and_windows(rng, now_ms)
+        let toa_ms = self.data_airtime_ms(frame_len);
+        self.tx_config_and_windows(rng, toa_ms, now_ms)
     }
 
     /// Channel selection, TX power, and RX windows for the next data
@@ -570,9 +562,11 @@ impl Mac {
     fn tx_config_and_windows<RNG: RngCore>(
         &mut self,
         rng: &mut RNG,
+        toa_ms: u32,
         now_ms: Option<u64>,
     ) -> (radio::TxConfig, RxWindows) {
-        let band_free = |band: &region::DutyCycleBand| self.scheduler.band_available(band, now_ms);
+        let band_free =
+            |band: &region::DutyCycleBand| self.scheduler.band_available(band, toa_ms, now_ms);
         let (mut tx_config, tx_channel) = self.region.create_tx_config(
             rng,
             self.configuration.data_rate,

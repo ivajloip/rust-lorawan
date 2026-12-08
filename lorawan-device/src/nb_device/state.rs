@@ -518,8 +518,8 @@ impl WaitingForRx {
                 // Re-run the normal channel selection so retransmissions hop
                 // frequencies as usual; the frame itself (and its FCntUp) is
                 // unchanged.
-                let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng, None);
                 let frame_len = retransmit_buf.as_ref_for_read().len();
+                let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng, frame_len, None);
                 let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
                 match radio.handle_event(event) {
                     Ok(response) => {
@@ -664,8 +664,8 @@ impl WaitingForRetransmitTimeout {
                 RetransmitTimeoutAction::NoAck => (State::Idle(Idle), Ok(Response::NoAck)),
                 RetransmitTimeoutAction::Retransmit(frame, fcnt_up) => {
                     // Re-select the channel; the frame itself is unchanged.
-                    let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng, None);
                     let frame_len = retransmit_buf.as_ref_for_read().len();
+                    let (tx, rx_windows) = mac.retransmit_config::<RNG>(rng, frame_len, None);
                     let event = radio::Event::TxRequest(tx, retransmit_buf.as_ref_for_read());
                     match radio.handle_event(event) {
                         Ok(response) => {
