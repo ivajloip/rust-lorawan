@@ -1,5 +1,6 @@
 //! LoRaWAN 1.0.4 Certification testcases
 //! Based on LoRaWAN 1.0.4 End Device Certification Test Specification v1.6.1
+use super::exhaust_the_default_band;
 use super::net;
 use super::nvm::{MockStore, dev_nonce};
 use super::util;
@@ -18,6 +19,7 @@ mod mac_common;
 #[cfg(feature = "class-c")]
 mod class_c_eu868;
 mod dlchannelreq_eu868;
+mod duty_cycle_eu868;
 mod join_cflist_eu868;
 mod linkadrreq_eu868;
 mod mac_in_app_payload_and_fopts;

@@ -706,9 +706,19 @@ where
                 &empty,
                 self.timer.now_ms().await,
             ) {
+                Ok(v) => v,
+                // The band budget cannot fit it yet: it stays pending and
+                // goes out on a later uplink, keeping the application's
+                // uplink result.
+                Err(mac::Error::DutyCycleBackoff { remaining_ms }) => {
+                    debug!(
+                        "duty-cycle backoff: {} ms remaining, deferring the forced uplink",
+                        remaining_ms
+                    );
+                    return Ok(reported.unwrap_or(mac::Response::NoUpdate));
+                }
                 Err(mac::Error::SessionExpired) => return Ok(mac::Response::SessionExpired),
                 Err(e) => return Err(e.into()),
-                Ok(v) => v,
             };
             self.retransmit_buffer.clear();
             self.retransmit_buffer.extend_from_slice(self.radio_buffer.as_ref_for_read()).unwrap();
