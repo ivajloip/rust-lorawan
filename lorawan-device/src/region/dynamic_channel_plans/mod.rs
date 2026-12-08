@@ -280,7 +280,7 @@ impl<R: DynamicChannelRegion> RegionHandler for DynamicChannelPlan<R> {
                     let filtered =
                         self.channels.iter().enumerate().fold(0u128, |mask, (index, channel)| {
                             if eligible & (1u128 << index) != 0
-                                && channel.as_ref().is_none_or(|ch| {
+                                && channel.as_ref().is_some_and(|ch| {
                                     self.duty_cycle_band(ch.ul_frequency()).is_none_or(band_free)
                                 })
                             {
