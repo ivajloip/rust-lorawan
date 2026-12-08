@@ -77,6 +77,18 @@ impl BandBudget {
             self.toa_ms = 0;
         }
     }
+
+    /// How long to wait (ms) before `toa_ms` more airtime fits the window.
+    ///
+    /// `None` means it fits now.
+    fn wait_ms(&self, toa_ms: u32, now: u64) -> Option<u32> {
+        let end = self.window_start?.saturating_add(HOUR_MS);
+        if now >= end || self.toa_ms.saturating_add(toa_ms) <= self.allowed_ms() {
+            return None;
+        }
+        // Wait until the window rolls over.
+        Some(u32::try_from(end - now).unwrap_or(u32::MAX))
+    }
 }
 
 /// Join-cycle state (TS001 §7): airtime of the current Table 56 phase and
@@ -258,24 +270,19 @@ impl Scheduler {
     ///
     /// `None` means the transmission may start now.
     pub(crate) fn band_wait_ms(
-        &mut self,
+        &self,
         band: &crate::region::DutyCycleBand,
         toa_ms: u32,
         now_ms: Option<u64>,
     ) -> Option<u32> {
         // Without a clock the application handles the duty cycle.
         let now = now_ms?;
-        let index = self.bands.iter().position(|slot| {
-            slot.as_ref()
-                .is_some_and(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
-        })?;
-        let slot = self.bands[index].as_mut().unwrap();
-        slot.credit(Some(now));
-        if slot.toa_ms.saturating_add(toa_ms) <= slot.allowed_ms() {
-            return None;
-        }
-        // Wait until the window rolls over.
-        slot.window_start.map(|start| (start + HOUR_MS - now) as u32)
+        // No ledger yet: the whole window is free.
+        self.bands
+            .iter()
+            .flatten()
+            .find(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)?
+            .wait_ms(toa_ms, now)
     }
 
     /// Account the airtime of an attempted Join-Request, creating the ledger on first use.
@@ -314,25 +321,7 @@ impl Scheduler {
         band: &crate::region::DutyCycleBand,
         now_ms: Option<u64>,
     ) -> bool {
-        // Without a clock the application handles the duty cycle.
-        let Some(now) = now_ms else {
-            return true;
-        };
-        let Some(index) = self.bands.iter().position(|slot| {
-            slot.as_ref()
-                .is_some_and(|b| b.freq_min == band.freq_min && b.freq_max == band.freq_max)
-        }) else {
-            // No ledger yet: the whole window is free.
-            return true;
-        };
-        let slot = self.bands[index].as_ref().unwrap();
-        if let Some(start) = slot.window_start
-            && now >= start.saturating_add(HOUR_MS)
-        {
-            // The window has rolled over.
-            return true;
-        }
-        slot.toa_ms.saturating_add(1) <= slot.allowed_ms()
+        self.band_wait_ms(band, 1, now_ms).is_none()
     }
 
     /// The airtime accrued in the ledger of `band`.
@@ -487,9 +476,10 @@ mod test {
         scheduler.account_band(&b, 3_000, Some(1_000));
         assert_eq!(scheduler.band_toa_ms(&b), Some(3_000));
         assert_eq!(scheduler.band_wait_ms(&b, 3_000, Some(1_000)), Some(3_600_000));
-        // An hour later the window rolls over and the airtime is 0 again.
+        // An hour later the window rolls over and the airtime starts from 0.
         assert_eq!(scheduler.band_wait_ms(&b, 3_000, Some(1_000 + HOUR)), None);
-        assert_eq!(scheduler.band_toa_ms(&b), Some(0));
+        scheduler.account_band(&b, 3_000, Some(1_000 + HOUR));
+        assert_eq!(scheduler.band_toa_ms(&b), Some(3_000));
     }
 
     #[test]
