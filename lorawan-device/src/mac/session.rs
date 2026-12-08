@@ -981,6 +981,28 @@ mod tests {
     }
 
     #[test]
+    #[should_panic]
+    fn a_refused_uplink_reports_the_shortest_band_wait() {
+        let send = SendData { data: &[0u8; 10], fport: 1, confirmed: false };
+        // Whatever channel the selection lands on.
+        for seed in 0..32 {
+            let mut mac = eu868_mac_with_a_band_l_channel();
+            // Both bands are full. At minute 56, band L's window ends in 4
+            // minutes and band M's in 59.
+            let band_l = *mac.region.duty_cycle_band(867_100_000).unwrap();
+            let band_m = *mac.region.duty_cycle_band(868_100_000).unwrap();
+            mac.scheduler.account_band(&band_l, 36_000, Some(0));
+            mac.scheduler.account_band(&band_m, 36_000, Some(55 * 60_000));
+
+            let mut buf: RadioBuffer<256> = RadioBuffer::new();
+            let err = mac
+                .send::<_, 256>(&mut SeqRng(seed), &mut buf, &send, Some(56 * 60_000))
+                .unwrap_err();
+            assert!(matches!(err, crate::mac::Error::DutyCycleBackoff { remaining_ms: 240_000 }));
+        }
+    }
+
+    #[test]
     fn send_reports_the_session_state_before_the_band_wait() {
         let mut mac = eu868_mac();
         // Exhaust the band so a wait is due.
