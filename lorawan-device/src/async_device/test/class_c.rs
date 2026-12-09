@@ -147,3 +147,21 @@ async fn test_class_c_confirmed_downlink_when_session_expired_does_not_transmit_
     assert!(matches!(r.response(), Ok(crate::async_device::ListenResponse::SessionExpired)));
     assert!(r.uplinks().is_empty(), "must not transmit an ACK after SessionExpired");
 }
+
+/// A Class C downlink shall not carry MAC commands: a frame received in
+/// RXC with one is silently discarded and never answered.
+#[tokio::test]
+async fn test_class_c_mac_command_in_rxc_is_discarded() {
+    let mut net = util::setup_with_session_class_c().await;
+    // DevStatusReq in the RXC gap before RX1.
+    let action = ExchangeAction::none().rxc_after(0, Pkt::mac("06"));
+    let r = net.exchange(&[1, 2, 3], 3, false, action).await;
+    r.expect_rx_complete();
+
+    let device = net.device();
+    let session = device.mac.get_session().unwrap();
+    assert!(
+        session.uplink.mac_commands().is_empty(),
+        "a Class C downlink carrying a MAC command must be silently discarded",
+    );
+}
