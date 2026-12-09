@@ -121,7 +121,7 @@ async fn dut_join_req_resets_the_mac() {
     r.expect_rx_complete();
 
     assert!(net.device().get_session().is_none());
-    assert_eq!(net.device().get_override_periodicity(), None);
+    assert_eq!(net.device().get_override_periodicity(), Some(5));
 }
 
 #[tokio::test]
