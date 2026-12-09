@@ -33,3 +33,20 @@ async fn a_deferred_answer_goes_out_on_a_later_uplink() {
         _ => panic!("expected a data payload"),
     }
 }
+
+/// An uplink goes out despite a full band once enforcement is deactivated.
+#[tokio::test]
+async fn deactivating_enforcement_lets_an_uplink_out_on_a_full_band() {
+    let (radio, timer, device) = util::session_with_region(EU868::new_eu868().into());
+    let mut net = Net::new(radio, timer, device).await;
+
+    // Deactivate regional duty-cycle enforcement (CID 0x05, payload 0x00).
+    let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::cp_cmd("0500"))).await;
+    r.expect_downlink_received();
+
+    exhaust_the_default_band(net.device());
+
+    let r = net.exchange(&[4, 5, 6], 3, false, ExchangeAction::none()).await;
+    r.expect_rx_complete();
+    assert!(!r.uplinks().is_empty(), "deactivated enforcement must not defer the uplink");
+}

@@ -19,6 +19,10 @@ pub(crate) struct Scheduler {
     /// Staged certification answer.
     #[cfg(feature = "certification")]
     certification: Option<heapless::Vec<u8, 256>>,
+    /// Whether regional duty-cycle limits are enforced, toggled by the
+    /// RegionalDutyCycleCtrlReq certification command.
+    #[cfg(feature = "certification")]
+    pub(crate) duty_cycle_enforcement: bool,
     /// Staged multicast setup answers.
     #[cfg(feature = "multicast")]
     multicast_setup: Option<heapless::Vec<u8, 256>>,
@@ -161,6 +165,8 @@ impl Scheduler {
             join: None,
             #[cfg(feature = "certification")]
             certification: None,
+            #[cfg(feature = "certification")]
+            duty_cycle_enforcement: true,
             #[cfg(feature = "multicast")]
             multicast_setup: None,
             bands: [None; MAX_BANDS],
@@ -170,6 +176,12 @@ impl Scheduler {
     #[cfg(feature = "certification")]
     pub(crate) fn stage_certification(&mut self, answer: heapless::Vec<u8, 256>) {
         self.certification = Some(answer)
+    }
+
+    /// Enable or disable regional duty-cycle enforcement.
+    #[cfg(feature = "certification")]
+    pub(crate) fn set_duty_cycle_enforcement(&mut self, enabled: bool) {
+        self.duty_cycle_enforcement = enabled;
     }
 
     /// Append a multicast setup answer to the staged answers.
@@ -258,6 +270,10 @@ impl Scheduler {
         toa_ms: u32,
         now_ms: Option<u64>,
     ) {
+        #[cfg(feature = "certification")]
+        if !self.duty_cycle_enforcement {
+            return;
+        }
         let slot = self.band_slot(band, now_ms);
         slot.credit(now_ms);
         if slot.window_start.is_none() {
@@ -276,6 +292,10 @@ impl Scheduler {
         toa_ms: u32,
         now_ms: Option<u64>,
     ) -> Option<u32> {
+        #[cfg(feature = "certification")]
+        if !self.duty_cycle_enforcement {
+            return None;
+        }
         // Without a clock the application handles the duty cycle.
         let now = now_ms?;
         // No ledger yet: the whole window is free.
@@ -443,6 +463,22 @@ mod test {
         assert!(scheduler.take_due_certification().is_none());
         #[cfg(feature = "multicast")]
         assert!(scheduler.take_due_multicast_setup().is_none());
+    }
+
+    #[cfg(feature = "certification")]
+    #[test]
+    fn band_airtime_does_not_accrue_while_deactivated() {
+        let mut scheduler = Scheduler::new();
+        let band = band(868_100_000, BandDuty::OnePercent);
+        scheduler.set_duty_cycle_enforcement(false);
+        scheduler.account_band(&band, 36_000, Some(0));
+        assert!(
+            scheduler.band_toa_ms(&band).is_none(),
+            "airtime must not accrue while enforcement is off"
+        );
+        scheduler.set_duty_cycle_enforcement(true);
+        scheduler.account_band(&band, 1_000, Some(0));
+        assert_eq!(scheduler.band_toa_ms(&band), Some(1_000));
     }
 
     use crate::region::{BandDuty, DutyCycleBand};

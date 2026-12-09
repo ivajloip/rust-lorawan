@@ -172,7 +172,7 @@ pub(crate) struct Mac {
     identity: Option<PersistentIdentity>,
     /// The uplink scheduler, keeping track of the join airtime budget and
     /// storing the pending package answers.
-    scheduler: scheduler::Scheduler,
+    pub(crate) scheduler: scheduler::Scheduler,
     #[cfg(feature = "certification")]
     certification: certification::Certification,
     #[cfg(feature = "multicast")]
@@ -730,6 +730,7 @@ impl Mac {
             self.configuration = Configuration::default_for_region(&self.region);
             self.identity = None;
             self.certification = certification::Certification::new();
+            self.scheduler.set_duty_cycle_enforcement(true);
             #[cfg(feature = "multicast")]
             {
                 self.multicast = multicast::Multicast::new();

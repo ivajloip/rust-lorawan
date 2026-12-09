@@ -314,6 +314,9 @@ impl Session {
                                 scheduler,
                             ) {
                                 AdrBitChange(adr) => configuration.set_adr(adr),
+                                RegionalDutyCycleCtrl(enabled) => {
+                                    scheduler.set_duty_cycle_enforcement(enabled);
+                                }
                                 DutJoinReq => {
                                     return Response::DeviceHandler(DeviceEvent::ResetMac);
                                 }
@@ -1156,6 +1159,46 @@ mod tests {
 
         assert!(!mac.configuration.adr_enabled);
         assert_eq!(mac.configuration.data_rate, DR::_3);
+    }
+
+    #[cfg(feature = "certification")]
+    #[test]
+    fn mac_reset_keeps_the_duty_cycle_deactivation() {
+        let mut mac = eu868_mac();
+        let dr = mac.region.get_datarate(5).unwrap();
+        let rf =
+            RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
+        let tx_config = TxConfig { pw: 14, rf };
+        let band = mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap().clone();
+        mac.scheduler.account_band(&band, 36_000, Some(0));
+        mac.scheduler.set_duty_cycle_enforcement(false);
+
+        mac.reset(true);
+
+        assert!(
+            mac.scheduler.band_wait_ms(&band, 1_000, Some(0)).is_none(),
+            "the deactivation must survive the join request"
+        );
+    }
+
+    #[cfg(feature = "certification")]
+    #[test]
+    fn device_reset_restores_duty_cycle_enforcement() {
+        let mut mac = eu868_mac();
+        let dr = mac.region.get_datarate(5).unwrap();
+        let rf =
+            RfConfig { frequency: 868_100_000, modulation: dr.modulation, max_payload_len: 255 };
+        let tx_config = TxConfig { pw: 14, rf };
+        let band = mac.region.duty_cycle_band(tx_config.rf.frequency).unwrap().clone();
+        mac.scheduler.account_band(&band, 36_000, Some(0));
+        mac.scheduler.set_duty_cycle_enforcement(false);
+
+        mac.reset(false);
+
+        assert!(
+            mac.scheduler.band_wait_ms(&band, 1_000, Some(0)).is_some(),
+            "the device reset must restore the default"
+        );
     }
 
     #[cfg(feature = "certification")]
