@@ -477,6 +477,16 @@ impl Session {
         if self.fcnt_up_exhausted() {
             return Err(super::Error::SessionExpired);
         }
+        let max_frm_payload =
+            max_mac_payload_len.saturating_sub(FHDR_MIN_LEN as u8 + FPORT_LEN as u8) as usize;
+        // Rejected before FCntUp or the pending ACK is spent: a frame that
+        // never goes out must not consume either.
+        if let AppPayload::Data { data, .. } = &app_payload {
+            let queued = self.uplink.mac_commands().len();
+            if keeps_app_payload(queued, max_frm_payload) && data.len() > max_frm_payload - queued {
+                return Err(super::Error::PayloadTooLarge);
+            }
+        }
         tx_buffer.clear();
         // The FCntUp is consumed when the frame is prepared: retransmissions
         // reuse the prepared frame, and a downlink accepted mid-cycle neither
@@ -505,16 +515,12 @@ impl Session {
         // MAC answers take priority over application data. If they fit in
         // FOpts, keep the application payload. Otherwise send them in FPort 0
         // and truncate only at the current data rate's maximum payload.
-        let max_frm_payload =
-            max_mac_payload_len.saturating_sub(FHDR_MIN_LEN as u8 + FPORT_LEN as u8) as usize;
         let mac_commands = self.uplink.mac_commands();
         let mac_commands_len = mac_commands_prefix_len(mac_commands, max_frm_payload);
         self.app_payload_dropped = false;
         let (f_opts, payload) = match app_payload {
-            // Keep the application payload only when the queued MAC answers
-            // fit in FOpts and within the current data rate's payload limit.
             AppPayload::Data { f_port, data }
-                if mac_commands.len() <= FOPTS_MAX_LEN.min(max_frm_payload) =>
+                if keeps_app_payload(mac_commands.len(), max_frm_payload) =>
             {
                 (mac_commands, Payload::Data { f_port, data })
             }
@@ -771,6 +777,12 @@ impl Session {
             configuration.data_rate = datarate;
         }
     }
+}
+
+/// The application payload is kept when the MAC commands fit in FOpts and
+/// within the payload limit.
+fn keeps_app_payload(mac_commands_len: usize, max_frm_payload: usize) -> bool {
+    mac_commands_len <= FOPTS_MAX_LEN.min(max_frm_payload)
 }
 
 /// Length of the longest prefix of complete MAC commands that fits in `max_len`.
@@ -1536,7 +1548,6 @@ mod tests {
 
     /// A payload over the data-rate limit is rejected.
     #[test]
-    #[ignore = "uplink payload cap not yet enforced"]
     fn oversized_application_payload_is_rejected() {
         use lorawan::packet_length::phy::mac::{FPORT_LEN, fhdr::FHDR_MIN_LEN};
         let mut mac = eu868_mac();
@@ -1562,12 +1573,14 @@ mod tests {
             &configuration,
             max_mac_payload_len,
         );
-        assert!(result.is_err(), "a payload over the data-rate limit must be rejected");
+        assert!(
+            matches!(result, Err(crate::mac::Error::PayloadTooLarge)),
+            "a payload over the data-rate limit must be rejected"
+        );
     }
 
     /// MAC commands in FOpts shrink the application payload budget.
     #[test]
-    #[ignore = "uplink payload cap not yet enforced"]
     fn mac_commands_shrink_the_application_payload_budget() {
         use lorawan::packet_length::phy::mac::{FPORT_LEN, fhdr::FHDR_MIN_LEN};
         let mut mac = eu868_mac();
@@ -1595,13 +1608,15 @@ mod tests {
             &configuration,
             max_mac_payload_len,
         );
-        assert!(result.is_err(), "the application payload must fit alongside the MAC commands");
+        assert!(
+            matches!(result, Err(crate::mac::Error::PayloadTooLarge)),
+            "the application payload must fit alongside the MAC commands"
+        );
     }
 
     /// At the highest data rate an oversized payload is rejected before it can
     /// overflow the buffer.
     #[test]
-    #[ignore = "uplink payload cap not yet enforced"]
     fn application_payload_at_the_frame_buffer_limit_is_rejected() {
         use lorawan::packet_length::phy::mac::{FPORT_LEN, fhdr::FHDR_MIN_LEN};
         let mut mac = eu868_mac();
@@ -1627,7 +1642,10 @@ mod tests {
             &configuration,
             max_mac_payload_len,
         );
-        assert!(result.is_err(), "an oversized payload must be rejected, not overflow the buffer");
+        assert!(
+            matches!(result, Err(crate::mac::Error::PayloadTooLarge)),
+            "an oversized payload must be rejected, not overflow the buffer"
+        );
     }
 
     /// Application data on FPort 0, reserved for MAC commands, is rejected.
