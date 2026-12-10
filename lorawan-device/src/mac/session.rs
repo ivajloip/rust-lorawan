@@ -432,10 +432,7 @@ impl Session {
         let app_payload = match NonZeroU8::new(data.fport) {
             Some(f_port) => AppPayload::Data { f_port, data: data.data },
             None if data.data.is_empty() => AppPayload::FPort0,
-            None => {
-                // TODO: Return a proper Error instead of panicking.
-                panic!("Error assembling packet! Data payload with fport 0 not allowed");
-            }
+            None => return Err(super::Error::DataOnFPortZero),
         };
         self.prepare_buffer_inner(
             app_payload,
@@ -1631,6 +1628,26 @@ mod tests {
             max_mac_payload_len,
         );
         assert!(result.is_err(), "an oversized payload must be rejected, not overflow the buffer");
+    }
+
+    /// Application data on FPort 0, reserved for MAC commands, is rejected.
+    #[test]
+    fn data_payload_on_fport_zero_is_rejected() {
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        let configuration = mac.configuration;
+        let max_mac_payload_len =
+            mac.region.get_max_payload_length(configuration.data_rate, false, false);
+
+        let session = mac.get_session_mut().unwrap();
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        let result = session.prepare_buffer::<256>(
+            &SendData { data: &[1, 2, 3], fport: 0, confirmed: false },
+            &mut tx,
+            &configuration,
+            max_mac_payload_len,
+        );
+        assert!(matches!(result, Err(crate::mac::Error::DataOnFPortZero)));
     }
 
     #[test]
