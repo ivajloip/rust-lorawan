@@ -1544,6 +1544,37 @@ mod tests {
         assert!(!mac.take_payload_dropped());
     }
 
+    /// A payload over the data-rate limit is rejected.
+    #[test]
+    #[ignore = "uplink payload cap not yet enforced"]
+    fn oversized_application_payload_is_rejected() {
+        use lorawan::packet_length::phy::mac::{FPORT_LEN, fhdr::FHDR_MIN_LEN};
+        let mut mac = eu868_mac();
+        mac.set_session(session());
+        mac.configuration.data_rate = DR::_0;
+        let configuration = mac.configuration;
+        let max_mac_payload_len =
+            mac.region.get_max_payload_length(configuration.data_rate, false, false);
+        // Budget for the payload after FHDR and FPort.
+        let max_data = max_mac_payload_len as usize - FHDR_MIN_LEN - FPORT_LEN;
+
+        // One byte past that budget.
+        let mut payload: heapless::Vec<u8, 256> = heapless::Vec::new();
+        for _ in 0..=max_data {
+            payload.push(0x01).unwrap();
+        }
+
+        let session = mac.get_session_mut().unwrap();
+        let mut tx: RadioBuffer<256> = RadioBuffer::new();
+        let result = session.prepare_buffer::<256>(
+            &SendData { data: payload.as_slice(), fport: 1, confirmed: false },
+            &mut tx,
+            &configuration,
+            max_mac_payload_len,
+        );
+        assert!(result.is_err(), "a payload over the data-rate limit must be rejected");
+    }
+
     #[test]
     fn retransmission_reselects_channel() {
         let mut mac = eu868_mac();
