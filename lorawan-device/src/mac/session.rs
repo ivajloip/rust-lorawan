@@ -555,8 +555,9 @@ impl Session {
                 tx_buffer.clear();
                 tx_buffer.extend_from_slice(packet).unwrap();
             }
-            // TODO: Return a proper Error instead of panicking.
-            Err(e) => panic!("Error assembling packet! {:?} ", e),
+            // The payload cap, FOpts handling and supplied app key rule out
+            // every build_into error, so there is nothing to propagate.
+            Err(e) => unreachable!("build_into cannot fail here, got {:?}", e),
         }
         self.uplink.clear_mac_commands(true);
         Ok(fcnt)
