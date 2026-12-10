@@ -206,6 +206,8 @@ pub enum Error {
     DutyCycleBackoff {
         remaining_ms: u32,
     },
+    /// Application attempted to send data on FPort 0, reserved for MAC commands.
+    DataOnFPortZero,
     #[cfg(feature = "multicast")]
     Multicast(multicast::Error),
 }
