@@ -208,6 +208,8 @@ pub enum Error {
     },
     /// Application attempted to send data on FPort 0, reserved for MAC commands.
     DataOnFPortZero,
+    /// The application payload exceeds the current data rate's maximum.
+    PayloadTooLarge,
     #[cfg(feature = "multicast")]
     Multicast(multicast::Error),
 }
