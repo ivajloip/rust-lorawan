@@ -456,13 +456,11 @@ impl Session {
                 return Err(super::Error::PayloadTooLarge);
             }
         }
-        tx_buffer.clear();
         // The FCntUp is consumed when the frame is prepared: retransmissions
         // reuse the prepared frame, and a downlink accepted mid-cycle neither
         // skips a value nor consumes it twice.
         let fcnt = self.fcnt_up;
         self.fcnt_up = self.fcnt_up.saturating_add(1);
-        let mut buf = [0u8; 256];
 
         let ack = self.uplink.confirms_downlink();
         if ack {
@@ -517,6 +515,7 @@ impl Session {
             f_opts,
             payload,
         };
+        let mut buf = [0u8; 256];
         let nwk_crypto = DefaultCrypto::new(self.nwkskey.inner());
         let app_crypto = DefaultCrypto::new(self.appskey.inner());
         match frame.build_into(&mut buf, &nwk_crypto, Some(&app_crypto)) {
