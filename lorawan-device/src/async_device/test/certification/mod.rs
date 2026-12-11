@@ -1,5 +1,6 @@
 //! LoRaWAN 1.0.4 Certification testcases
 //! Based on LoRaWAN 1.0.4 End Device Certification Test Specification v1.6.1
+use super::exhaust_the_default_band;
 use super::net;
 use super::nvm::{MockStore, dev_nonce};
 use super::util;
@@ -18,6 +19,7 @@ mod mac_common;
 #[cfg(feature = "class-c")]
 mod class_c_eu868;
 mod dlchannelreq_eu868;
+mod duty_cycle_eu868;
 mod join_cflist_eu868;
 mod linkadrreq_eu868;
 mod mac_in_app_payload_and_fopts;
@@ -116,12 +118,17 @@ async fn dut_join_req_resets_the_mac() {
     let (radio, timer, device) = util::setup_with_session();
     let mut net = Net::new(radio, timer, device).await;
     net.device().override_periodicity = Some(5);
+    net.device().mac.scheduler.set_duty_cycle_enforcement(false);
 
     let r = net.exchange(&[1, 2, 3], 3, false, ExchangeAction::rx1(Pkt::cp_cmd("02"))).await;
     r.expect_rx_complete();
 
     assert!(net.device().get_session().is_none());
     assert_eq!(net.device().get_override_periodicity(), Some(5));
+    assert!(
+        !net.device().mac.scheduler.duty_cycle_enforcement,
+        "the join request must not undo the deactivation"
+    );
 }
 
 #[tokio::test]

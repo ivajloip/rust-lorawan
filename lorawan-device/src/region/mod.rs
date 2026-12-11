@@ -165,6 +165,10 @@ pub(crate) trait ChannelRegion {
         out
     }
 
+    fn duty_cycle_bands() -> &'static [DutyCycleBand] {
+        &[]
+    }
+
     fn get_max_payload_length(datarate: DR, repeater_compatible: bool, dwell_time: bool) -> u8 {
         let Some(Some(dr)) = Self::datarates().get(datarate as usize) else {
             return 0;
@@ -295,6 +299,41 @@ impl State {
             Self::RU864(_) => Region::RU864,
             #[cfg(feature = "region-us915")]
             Self::US915(_) => Region::US915,
+        }
+    }
+}
+
+/// A duty-cycled sub-band of the region (ETSI or other regulatory limits).
+/// A frequency is governed by the first band it falls into (first match
+/// wins).
+/// Uncovered frequencies are unrestricted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DutyCycleBand {
+    /// The half-open frequency span `[start, end)` of the band.
+    pub(crate) freq_range: core::ops::Range<u32>,
+    /// The maximum average transmit duty cycle of the band.
+    pub(crate) regulation: BandDuty,
+}
+
+/// The maximum average transmit duty cycle, as set by a regulation.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BandDuty {
+    /// 0.1 %
+    ZeroOnePercent,
+    /// 1 %
+    OnePercent,
+    /// 10 %
+    TenPercent,
+}
+
+impl BandDuty {
+    /// The airtime the duty cycle allows per hour, in ms.
+    pub(crate) fn allowed_ms(self) -> u32 {
+        match self {
+            BandDuty::ZeroOnePercent => 3_600,
+            BandDuty::OnePercent => 36_000,
+            BandDuty::TenPercent => 360_000,
         }
     }
 }
@@ -534,8 +573,9 @@ impl Configuration {
         rng: &mut RNG,
         datarate: DR,
         frame: &Frame,
+        band_free: Option<&dyn Fn(&DutyCycleBand) -> bool>,
     ) -> (TxConfig, TxChannel) {
-        let tx_channel = self.select_tx_channel(rng, datarate, frame);
+        let tx_channel = self.select_tx_channel(rng, datarate, frame, band_free);
         let tx_config = TxConfig {
             // We can do this safely, as default output power will be positive
             pw: self.check_tx_power(0).unwrap().unwrap() as i8,
@@ -583,8 +623,9 @@ impl Configuration {
         rng: &mut RNG,
         datarate: DR,
         frame: &Frame,
+        band_free: Option<&dyn Fn(&DutyCycleBand) -> bool>,
     ) -> TxChannel {
-        mut_region_dispatch!(self, select_tx_channel, rng, datarate, frame)
+        mut_region_dispatch!(self, select_tx_channel, rng, datarate, frame, band_free)
     }
 
     pub(crate) fn snapshot_selection(&mut self) {
@@ -593,6 +634,20 @@ impl Configuration {
 
     pub(crate) fn restore_selection(&mut self) {
         mut_region_dispatch!(self, restore_selection)
+    }
+
+    pub(crate) fn duty_cycle_band(&self, freq_hz: u32) -> Option<&DutyCycleBand> {
+        region_dispatch!(self, duty_cycle_band, freq_hz)
+    }
+
+    /// The shortest wait `wait` reports among the duty-cycle bands of the
+    /// channels usable at `datarate`.
+    pub(crate) fn shortest_band_wait(
+        &self,
+        datarate: DR,
+        wait: &dyn Fn(&DutyCycleBand) -> Option<u32>,
+    ) -> Option<u32> {
+        region_dispatch!(self, shortest_band_wait, datarate, wait)
     }
 
     pub(crate) fn reset(&mut self) {
@@ -797,10 +852,17 @@ pub(crate) trait RegionHandler {
         rng: &mut RNG,
         datarate: DR,
         frame: &Frame,
+        band_free: Option<&dyn Fn(&DutyCycleBand) -> bool>,
     ) -> TxChannel;
 
     fn snapshot_selection(&mut self);
     fn restore_selection(&mut self);
+    fn duty_cycle_band(&self, freq_hz: u32) -> Option<&DutyCycleBand>;
+    fn shortest_band_wait(
+        &self,
+        datarate: DR,
+        wait: &dyn Fn(&DutyCycleBand) -> Option<u32>,
+    ) -> Option<u32>;
 
     fn get_rx_datarate(&self, datarate: DR, rx1_dr_offset: u8, window: &Window) -> DR;
     fn get_rx2_frequency(&self) -> u32;
@@ -1077,6 +1139,27 @@ mod tests {
 
     #[test]
     #[cfg(feature = "region-eu868")]
+    fn test_duty_cycle_band_eu868() {
+        let r = Configuration::new(Region::EU868);
+        // ETSI sub-bands
+        assert_eq!(r.duty_cycle_band(863_500_000).unwrap().regulation, BandDuty::ZeroOnePercent);
+        assert_eq!(r.duty_cycle_band(868_100_000).unwrap().regulation, BandDuty::OnePercent);
+        assert_eq!(r.duty_cycle_band(868_500_000).unwrap().regulation, BandDuty::OnePercent);
+        assert_eq!(r.duty_cycle_band(869_000_000).unwrap().regulation, BandDuty::ZeroOnePercent);
+        // the RX2 frequency 869.525 is in the 10 % band
+        assert_eq!(r.duty_cycle_band(869_525_000).unwrap().regulation, BandDuty::TenPercent);
+        assert_eq!(r.duty_cycle_band(869_900_000).unwrap().regulation, BandDuty::OnePercent);
+        // uncovered gaps fall to the global band
+        assert_eq!(r.duty_cycle_band(868_650_000).unwrap().regulation, BandDuty::ZeroOnePercent);
+        assert_eq!(r.duty_cycle_band(869_300_000).unwrap().regulation, BandDuty::ZeroOnePercent);
+        assert_eq!(r.duty_cycle_band(869_675_000).unwrap().regulation, BandDuty::ZeroOnePercent);
+        // outside the band table: no duty cycle tracked, but restrictions
+        // are (hopefully) handled by other means
+        assert!(r.duty_cycle_band(871_000_000).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "region-eu868")]
     fn test_dynamic_region_frequency_range() {
         let r = Configuration::new(Region::EU868);
         assert!(r.frequency_valid(863_000_000));
@@ -1255,7 +1338,7 @@ mod tests {
         let mut rng = CyclingRng(0);
         let mut seen = [None; 5];
         for packet in 0..5 {
-            let (tx, _) = config.create_tx_config(&mut rng, DR::_0, &Frame::Data);
+            let (tx, _) = config.create_tx_config(&mut rng, DR::_0, &Frame::Data, None);
             assert!(
                 !seen.contains(&Some(tx.rf.frequency)),
                 "all enabled channels must be used before reuse (packet {packet})"

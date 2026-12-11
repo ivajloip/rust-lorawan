@@ -135,6 +135,18 @@ pub async fn setup_with_session_class_c() -> Net {
     net
 }
 
+/// Prepare a class C device (EU868) whose first uplink has been
+/// acknowledged, so the RXC listen is active.
+#[cfg(feature = "class-c")]
+pub async fn setup_with_session_class_c_eu868() -> Net {
+    let (radio, timer, mut device) = session_with_region(region::EU868::new_eu868().into());
+    device.enable_class_c();
+    let mut net = Net::new(radio, timer, device).await;
+    let r = net.exchange(&[3, 2, 1], 3, false, ExchangeAction::rx1(Pkt::empty().ack())).await;
+    r.expect_downlink_received();
+    net
+}
+
 pub fn setup() -> (RadioChannel, TimerChannel, Device) {
     setup_internal((), None)
 }

@@ -592,6 +592,7 @@ where
             &mut self.rng,
             &mut self.radio_buffer,
             &SendData { data, fport, confirmed },
+            self.timer.now_ms().await,
         ) {
             Ok(v) => v,
             // The FCntUp counter is full, no further uplink can be prepared.
@@ -627,7 +628,8 @@ where
             let cycle = loop {
                 // Transmit the (possibly replaced) frame
                 let frame = self.retransmit_buffer.as_ref_for_read();
-                let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, frame.len().min(255) as u8);
+                let frame_len = frame.len();
+                let toa_ms = frame_airtime_ms(&tx_config.rf.modulation, frame_len.min(255) as u8);
                 self.radio.tx(tx_config, frame).await.map_err(Error::Radio)?;
                 self.mac.account_uplink(&tx_config, toa_ms, self.timer.now_ms().await);
 
@@ -637,13 +639,17 @@ where
                 match response {
                     // NbTrans: the MAC will resend this frame with the same FCntUp
                     mac::Response::Retransmit => {
-                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(&mut self.rng);
+                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(
+                            &mut self.rng,
+                            frame_len,
+                            self.timer.now_ms().await,
+                        );
                     }
                     // Every repetition of a confirmed frame waits RETRANSMIT_TIMEOUT.
                     mac::Response::RetransmitConfirmed => {
                         let timeout_ms = mac::retransmit_timeout_ms(&mut self.rng);
                         debug!(
-                            "Retransmitting confirmed frame; waiting {} ms before the next copy.",
+                            "Retransmitting confirmed frame; waiting {} ms before the next attempt.",
                             timeout_ms
                         );
                         // A downlink accepted during the wait (class C) ends the
@@ -651,7 +657,11 @@ where
                         if let Some(response) = self.retransmit_wait(timeout_ms).await? {
                             break response;
                         }
-                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(&mut self.rng);
+                        (tx_config, rx_windows) = self.mac.retransmit_config::<G>(
+                            &mut self.rng,
+                            frame_len,
+                            self.timer.now_ms().await,
+                        );
                     }
                     // A certification reset dropped the session mid-cycle.
                     mac::Response::NoUpdate => break mac::Response::NoUpdate,
@@ -670,6 +680,18 @@ where
                         break response;
                     }
                 }
+                // Every retry reselects its channel, so each attempt is
+                // checked against its own band budget.
+                // A retry that no longer fits ends the cycle.
+                if let Some(remaining_ms) =
+                    self.mac.duty_cycle_wait_ms(&tx_config, toa_ms, self.timer.now_ms().await)
+                {
+                    debug!(
+                        "duty-cycle backoff: {} ms remaining, ending the retransmissions",
+                        remaining_ms
+                    );
+                    break self.mac.end_retransmissions();
+                }
             };
             // Keep track of an earlier response
             reported = match (reported, cycle) {
@@ -683,12 +705,26 @@ where
                 return Ok(reported.unwrap_or(mac::Response::NoUpdate));
             }
             let empty = SendData { data: &[], fport: 0, confirmed: false };
-            let (forced_tx, forced_rx, _fcnt_up) =
-                match self.mac.send::<G, N>(&mut self.rng, &mut self.radio_buffer, &empty) {
-                    Err(mac::Error::SessionExpired) => return Ok(mac::Response::SessionExpired),
-                    Err(e) => return Err(e.into()),
-                    Ok(v) => v,
-                };
+            let (forced_tx, forced_rx, _fcnt_up) = match self.mac.send::<G, N>(
+                &mut self.rng,
+                &mut self.radio_buffer,
+                &empty,
+                self.timer.now_ms().await,
+            ) {
+                Ok(v) => v,
+                // The band budget cannot fit it yet: it stays pending and
+                // goes out on a later uplink, keeping the application's
+                // uplink result.
+                Err(mac::Error::DutyCycleBackoff { remaining_ms }) => {
+                    debug!(
+                        "duty-cycle backoff: {} ms remaining, deferring the forced uplink",
+                        remaining_ms
+                    );
+                    return Ok(reported.unwrap_or(mac::Response::NoUpdate));
+                }
+                Err(mac::Error::SessionExpired) => return Ok(mac::Response::SessionExpired),
+                Err(e) => return Err(e.into()),
+            };
             self.retransmit_buffer.clear();
             self.retransmit_buffer.extend_from_slice(self.radio_buffer.as_ref_for_read()).unwrap();
             (tx_config, rx_windows) = (forced_tx, forced_rx);
@@ -1131,21 +1167,35 @@ where
             // Handle pending ACKs or staged package answers as regular uplinks
             if self.mac.has_pending_immediate_ack() || self.mac.has_pending_package_answer() {
                 let empty = SendData { data: &[], fport: 0, confirmed: false };
-                let (tx_config, rx_windows, _fcnt_up) =
-                    match self.mac.send::<G, N>(&mut self.rng, &mut self.radio_buffer, &empty) {
-                        Err(mac::Error::SessionExpired) => {
-                            return Ok(ListenResponse::SessionExpired);
-                        }
-                        Err(e) => return Err(e.into()),
-                        Ok(v) => v,
-                    };
-                self.retransmit_buffer.clear();
-                self.retransmit_buffer
-                    .extend_from_slice(self.radio_buffer.as_ref_for_read())
-                    .unwrap();
-                // A downlink received in the ACK's own windows is queued for
-                // [`take_downlink`](Self::take_downlink).
-                let _ = self.run_uplink_cycle(tx_config, rx_windows).await?;
+                match self.mac.send::<G, N>(
+                    &mut self.rng,
+                    &mut self.radio_buffer,
+                    &empty,
+                    self.timer.now_ms().await,
+                ) {
+                    Ok((tx_config, rx_windows, _fcnt_up)) => {
+                        self.retransmit_buffer.clear();
+                        self.retransmit_buffer
+                            .extend_from_slice(self.radio_buffer.as_ref_for_read())
+                            .unwrap();
+                        // A downlink received in the ACK's own windows is queued for
+                        // [`take_downlink`](Self::take_downlink).
+                        let _ = self.run_uplink_cycle(tx_config, rx_windows).await?;
+                    }
+                    // The band budget cannot fit it yet: skip the forced
+                    // uplink and let the ACK or answer go out on a later
+                    // uplink, keeping the application's downlink response.
+                    Err(mac::Error::DutyCycleBackoff { remaining_ms }) => {
+                        debug!(
+                            "duty-cycle backoff: {} ms remaining, deferring the forced uplink",
+                            remaining_ms
+                        );
+                    }
+                    Err(mac::Error::SessionExpired) => {
+                        return Ok(ListenResponse::SessionExpired);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             let Some(response) = response else {
                 continue;

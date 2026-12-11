@@ -30,12 +30,35 @@ impl<R: DynamicChannelRegion> DynamicChannelPlan<R> {
 /// - DR0-DR11 (all)
 pub(crate) const SUPPORTED_SETS: [u16; 3] = [0x003F, 0x00FF, 0x0FFF];
 
+// ETSI EN 300 220-2 V3.3.1 (2025-03) sub-bands.
+const BANDS: [DutyCycleBand; 7] = [
+    // ETSI K: 863-865 MHz, ≤ 0.1 %
+    DutyCycleBand { freq_range: 863_000_000..865_000_000, regulation: BandDuty::ZeroOnePercent },
+    // ETSI L: 865-868 MHz, ≤ 1 %
+    DutyCycleBand { freq_range: 865_000_000..868_000_000, regulation: BandDuty::OnePercent },
+    // ETSI M: 868.0-868.6 MHz, ≤ 1 %
+    DutyCycleBand { freq_range: 868_000_000..868_600_000, regulation: BandDuty::OnePercent },
+    // ETSI N: 868.7-869.2 MHz, ≤ 0.1 %
+    DutyCycleBand { freq_range: 868_700_000..869_200_000, regulation: BandDuty::ZeroOnePercent },
+    // ETSI O: 869.4-869.65 MHz, ≤ 10 %
+    DutyCycleBand { freq_range: 869_400_000..869_650_000, regulation: BandDuty::TenPercent },
+    // ETSI Q: 869.7-870 MHz, ≤ 1 %
+    DutyCycleBand { freq_range: 869_700_000..870_000_000, regulation: BandDuty::OnePercent },
+    // uncovered gaps: force global 0.1 %
+    DutyCycleBand { freq_range: 863_000_000..870_000_000, regulation: BandDuty::ZeroOnePercent },
+];
+const _: () = assert!(BANDS.len() <= crate::mac::scheduler::MAX_BANDS);
+
 impl ChannelRegion for EU868Region {
     const DEFAULT_RX2_FREQ: u32 = 869_525_000;
     const MAX_RX1_DR_OFFSET: u8 = 5;
 
     fn datarates() -> &'static [Option<Datarate>; NUM_DATARATES as usize] {
         &DATARATES
+    }
+
+    fn duty_cycle_bands() -> &'static [DutyCycleBand] {
+        &BANDS
     }
 
     fn supported_sets() -> &'static [u16] {

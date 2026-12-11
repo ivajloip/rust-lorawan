@@ -422,6 +422,7 @@ mod test {
                 &mut rand::rngs::OsRng,
                 &mut buf,
                 &SendData { fport: 1, data: &[0x0; 1], confirmed: false },
+                None,
             )
             .unwrap();
         // Confirm that the first data frame occurs on our subband
@@ -487,6 +488,7 @@ mod test {
                     &mut rand::rngs::OsRng,
                     &mut buf,
                     &SendData { fport: 1, data: &[0x0; 1], confirmed: false },
+                    None,
                 )
                 .unwrap();
             // Confirm that the first data frame occurs on our subband

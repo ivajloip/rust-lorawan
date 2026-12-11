@@ -14,6 +14,7 @@ pub(crate) const LORAWAN_VERSION_1_0_4: [u8; 4] = [1, 0, 4, 0];
 pub(crate) enum Response {
     NoUpdate,
     AdrBitChange(bool),
+    RegionalDutyCycleCtrl(bool),
     DutJoinReq,
     DutResetReq,
     DutFPort224DisableReq,
@@ -118,6 +119,11 @@ impl Certification {
                 AdrBitChangeReq(payload) => {
                     if let Ok(adr) = payload.adr_enable() {
                         return Response::AdrBitChange(adr);
+                    }
+                }
+                RegionalDutyCycleCtrlReq(payload) => {
+                    if let Ok(enabled) = payload.duty_cycle() {
+                        return Response::RegionalDutyCycleCtrl(enabled);
                     }
                 }
                 TxFramesCtrlReq(payload) => {
