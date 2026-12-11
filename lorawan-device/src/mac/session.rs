@@ -429,6 +429,14 @@ impl Session {
         }
     }
 
+    /// Assemble a data uplink frame and write it to `tx_buffer`.
+    ///
+    /// `data` carries the FPort and application data.
+    ///
+    /// The frame consumes the next FCntUp when it is prepared: retransmissions
+    /// reuse the buffer (and the FCntUp) without preparing again, and a
+    /// downlink accepted mid-cycle can neither skip a counter value nor
+    /// consume it twice.
     pub(crate) fn prepare_buffer<const N: usize>(
         &mut self,
         data: &SendData<'_>,
@@ -441,45 +449,6 @@ impl Session {
             None if data.data.is_empty() => AppPayload::FPort0,
             None => return Err(super::Error::DataOnFPortZero),
         };
-        self.prepare_buffer_inner(
-            app_payload,
-            data.confirmed,
-            true,
-            tx_buffer,
-            configuration,
-            max_mac_payload_len,
-        )
-    }
-
-    /// FPort 0 carries MAC commands in the FRMPayload; an empty command list
-    /// omits FPort and FRMPayload altogether.
-    fn mac_commands_payload(cmds: &[u8]) -> Payload<'_> {
-        if cmds.is_empty() {
-            Payload::None
-        } else {
-            Payload::MacCommands(cmds)
-        }
-    }
-
-    /// Assemble a data uplink frame and write it to `tx_buffer`.
-    ///
-    /// `app_payload` carries the FPort and application data.
-    /// `handle_override` applies the certification confirmed-frame override to
-    /// the frame type.
-    ///
-    /// The frame consumes the next FCntUp when it is prepared: retransmissions
-    /// reuse the buffer (and the FCntUp) without preparing again, and a
-    /// downlink accepted mid-cycle can neither skip a counter value nor
-    /// consume it twice.
-    fn prepare_buffer_inner<const N: usize>(
-        &mut self,
-        app_payload: AppPayload<'_>,
-        confirmed: bool,
-        #[cfg_attr(not(feature = "certification"), allow(unused_variables))] handle_override: bool,
-        tx_buffer: &mut RadioBuffer<N>,
-        configuration: &super::Configuration,
-        max_mac_payload_len: u8,
-    ) -> Result<FcntUp, super::Error> {
         // The FCntUp counter is full, no further uplink can be prepared.
         if self.fcnt_up_exhausted() {
             return Err(super::Error::SessionExpired);
@@ -513,9 +482,9 @@ impl Session {
         // data rate.
         let adr_ack_req = adr && self.adr_ack_cnt >= ADR_ACK_LIMIT as u32;
 
-        self.confirmed = confirmed;
+        self.confirmed = data.confirmed;
         #[cfg(feature = "certification")]
-        if handle_override && let Some(v) = self.override_confirmed {
+        if let Some(v) = self.override_confirmed {
             self.confirmed = v;
         }
 
@@ -568,6 +537,16 @@ impl Session {
         }
         self.uplink.clear_mac_commands(true);
         Ok(fcnt)
+    }
+
+    /// FPort 0 carries MAC commands in the FRMPayload; an empty command list
+    /// omits FPort and FRMPayload altogether.
+    fn mac_commands_payload(cmds: &[u8]) -> Payload<'_> {
+        if cmds.is_empty() {
+            Payload::None
+        } else {
+            Payload::MacCommands(cmds)
+        }
     }
 
     /// The GPS time received in the last `DeviceTimeAns` downlink MAC command,
