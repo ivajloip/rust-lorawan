@@ -246,18 +246,6 @@ where
     }
 }
 
-impl RxMode {
-    fn from(mode: LorawanRxMode, bb: lora_modulation::BaseBandModulationParams) -> Self {
-        match mode {
-            LorawanRxMode::Continuous => RxMode::Continuous,
-            LorawanRxMode::Single { ms } => {
-                const PREAMBLE_SYMBOLS: u16 = 13;
-                RxMode::Single(PREAMBLE_SYMBOLS.saturating_add(bb.delay_in_symbols_ceil(ms)))
-            }
-        }
-    }
-}
-
 /// Choose how the chip should close a receive window `timeout_symbols` long.
 ///
 /// Uses the symbol timeout when it fits, otherwise falls back to the
