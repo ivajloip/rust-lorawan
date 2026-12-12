@@ -595,3 +595,49 @@ fn test_unicast_downlink_on_multicast_ports_is_delivered() {
         }
     }
 }
+
+/// A frame the MAC rejects does not close RX1: a downlink that follows in the
+/// same window is received.
+#[test]
+fn test_rejected_frame_keeps_rx1_open() {
+    let rejected_frames: [RxTxHandler; 2] = [foreign_frame::<1>, foreign_frame::<201>];
+    for rejected in rejected_frames {
+        let mut device = device_in_rx1();
+        let response = receive(&mut device, rejected);
+        assert!(matches!(response, Response::NoUpdate));
+        let response = receive(&mut device, unicast_frame::<1>);
+        assert!(matches!(response, Response::DownlinkReceived(0)));
+    }
+}
+
+/// After a rejected frame in RX1, RX2 opens as usual and receives.
+#[test]
+fn test_rejected_frame_in_rx1_is_followed_by_rx2() {
+    let rejected_frames: [RxTxHandler; 2] = [foreign_frame::<1>, foreign_frame::<201>];
+    for rejected in rejected_frames {
+        let mut device = device_in_rx1();
+        let response = receive(&mut device, rejected);
+        assert!(matches!(response, Response::NoUpdate));
+        let response = device.handle_event(Event::TimeoutFired).unwrap(); // end Rx1
+        assert!(matches!(response, Response::TimeoutRequest(2000)));
+        let response = device.handle_event(Event::TimeoutFired).unwrap(); // begin Rx2
+        assert!(matches!(response, Response::TimeoutRequest(2100)));
+        let response = receive(&mut device, unicast_frame::<1>);
+        assert!(matches!(response, Response::DownlinkReceived(0)));
+    }
+}
+
+/// After a rejected frame in RX2, the end of the window completes the uplink.
+#[test]
+fn test_rejected_frame_in_rx2_does_not_end_the_uplink() {
+    let rejected_frames: [RxTxHandler; 2] = [foreign_frame::<1>, foreign_frame::<201>];
+    for rejected in rejected_frames {
+        let mut device = device_in_rx2();
+        let response = receive(&mut device, rejected);
+        assert!(matches!(response, Response::NoUpdate));
+        assert!(!device.ready_to_send_data());
+        let response = device.handle_event(Event::TimeoutFired).unwrap(); // end Rx2
+        assert!(matches!(response, Response::RxComplete));
+        assert!(device.ready_to_send_data());
+    }
+}

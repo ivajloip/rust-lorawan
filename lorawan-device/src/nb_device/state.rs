@@ -405,6 +405,11 @@ impl WaitingForRx {
                                 &self.rf_config,
                                 handler,
                             );
+                            // A frame the MAC does not take, such as one from
+                            // another network, does not end the window.
+                            if let mac::Response::NoUpdate = response {
+                                return (State::WaitingForRx(self), Ok(Response::NoUpdate));
+                            }
                             #[cfg(feature = "certification")]
                             if let mac::Response::UplinkStaged = response {
                                 // Transmit the certification answer in place,

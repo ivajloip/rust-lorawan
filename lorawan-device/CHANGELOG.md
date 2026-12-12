@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## Unreleased
 
+- nb_device: a frame the device rejects (bad MIC, another network's frame) no
+  longer ends the receive windows. Since the NbTrans retransmission change it
+  put the device back to idle: RX2 was skipped and the uplink never completed
 - Security: nb_device: with the `multicast` feature enabled, any data frame on
   FPort 201..=205 heard in a receive window, also one from another network,
   panicked the device, as did a downlink for the device on FPort 200. Reported
