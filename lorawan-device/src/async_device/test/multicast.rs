@@ -62,27 +62,29 @@ fn mc_session_keys() -> (McNetSKey, McAppSKey) {
     )
 }
 
-/// A downlink of the multicast server to the group. It carries the group's
-/// own counter, not the one the network keeps for the device.
+/// Build a downlink of the multicast server to the group. It carries the
+/// group's own counter, not the one the network keeps for the device.
+fn build_mc_downlink(buf: &mut [u8], fcnt: u32) -> usize {
+    let (net_s_key, app_s_key) = mc_session_keys();
+    let frame = DataFrame {
+        frame_type: DataFrameType::UnconfirmedDown,
+        dev_addr: DevAddr::from_wire_bytes(*mc_addr().as_wire_bytes()),
+        fcnt,
+        payload: Payload::Data { f_port: NonZeroU8::new(MC_DATA_PORT).unwrap(), data: b"OPEN" },
+        ..Default::default()
+    };
+    frame
+        .build_into(
+            buf,
+            &DefaultCrypto::new(net_s_key.inner()),
+            Some(&DefaultCrypto::new(app_s_key.inner())),
+        )
+        .unwrap()
+        .len()
+}
+
 fn mc_downlink(fcnt: u32) -> Pkt {
-    Pkt::custom(move |buf, _| {
-        let (net_s_key, app_s_key) = mc_session_keys();
-        let frame = DataFrame {
-            frame_type: DataFrameType::UnconfirmedDown,
-            dev_addr: DevAddr::from_wire_bytes(*mc_addr().as_wire_bytes()),
-            fcnt,
-            payload: Payload::Data { f_port: NonZeroU8::new(MC_DATA_PORT).unwrap(), data: b"OPEN" },
-            ..Default::default()
-        };
-        frame
-            .build_into(
-                buf,
-                &DefaultCrypto::new(net_s_key.inner()),
-                Some(&DefaultCrypto::new(app_s_key.inner())),
-            )
-            .unwrap()
-            .len()
-    })
+    Pkt::custom(move |buf, _| build_mc_downlink(buf, fcnt))
 }
 
 /// Listen until the multicast downlink with this counter, the last of
@@ -398,4 +400,104 @@ async fn test_multicast_session_restored_by_the_application() {
         last_received + 1,
     )
     .await;
+}
+
+/// A data frame on a multicast port from a network this device is not part
+/// of: neither the address nor the MIC are its own.
+fn foreign_frame() -> Pkt {
+    Pkt::custom(|buf, _| {
+        let frame =
+            [0x60, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, MC_DATA_PORT, 1, 2, 3, 4, 5, 6];
+        buf[..frame.len()].copy_from_slice(&frame);
+        frame.len()
+    })
+}
+
+/// A frame to the address of the group by someone who does not hold its keys.
+fn forged_mc_downlink(fcnt: u32) -> Pkt {
+    Pkt::custom(move |buf, _| {
+        let len = build_mc_downlink(buf, fcnt);
+        buf[len - 1] ^= 0x01;
+        len
+    })
+}
+
+/// Frames the device must drop do not end the exchange: the downlink that
+/// follows in RX2 is received.
+#[tokio::test]
+async fn test_rejected_frames_on_multicast_port_do_not_end_reception() {
+    let mut net = setup_multicast().await;
+    net.listen(vec![mc_group_setup_req()]).await;
+    for rejected in [foreign_frame(), forged_mc_downlink(MIN_MC_FCNT), mc_downlink(MIN_MC_FCNT - 1)]
+    {
+        let action = ExchangeAction::rx1(rejected).in_window(2, Pkt::app(1, &[9]));
+        let r = net.exchange(&[1, 2, 3], 1, false, action).await;
+        r.expect_downlink_received();
+        assert_eq!(net.device().take_downlink().unwrap().fport, 1);
+    }
+    // The forged frame at minMcFCnt did not use the counter up.
+    listen_for_mc_downlink(&mut net, vec![mc_downlink(MIN_MC_FCNT)], MIN_MC_FCNT).await;
+}
+
+/// The same frames in RX2: the exchange ends without a downlink.
+#[tokio::test]
+async fn test_rejected_frames_on_multicast_port_in_rx2() {
+    let mut net = setup_multicast().await;
+    net.listen(vec![mc_group_setup_req()]).await;
+    for rejected in [foreign_frame(), forged_mc_downlink(MIN_MC_FCNT)] {
+        let r = net.exchange(&[1, 2, 3], 1, false, ExchangeAction::rx2(rejected)).await;
+        r.expect_rx_complete();
+    }
+}
+
+/// A multicast frame is received in the RX windows of an uplink too.
+#[tokio::test]
+async fn test_multicast_downlink_in_rx_windows() {
+    let mut net = setup_multicast().await;
+    net.listen(vec![mc_group_setup_req()]).await;
+    for (window, fcnt) in [(1, MIN_MC_FCNT), (2, MIN_MC_FCNT + 1)] {
+        let action = ExchangeAction::none().in_window(window, mc_downlink(fcnt));
+        let r = net.exchange(&[1, 2, 3], 1, false, action).await;
+        let Ok(SendResponse::Multicast(MulticastResponse::DownlinkReceived {
+            group_id: 1,
+            fcnt: f,
+        })) = r.response()
+        else {
+            panic!("expected a multicast downlink, got {:?}", r.response());
+        };
+        assert_eq!(*f, fcnt);
+        assert_mc_payload(&mut net);
+    }
+}
+
+/// Without a McKEKey and without a group, the multicast layer takes no frame:
+/// downlinks on its ports reach the application.
+#[tokio::test]
+async fn test_unicast_on_multicast_ports_without_multicast_setup() {
+    let mut net = util::setup_with_session_class_c().await;
+    for port in [MC_PORT, MC_DATA_PORT, 205] {
+        for action in
+            [ExchangeAction::rx1(Pkt::app(port, &[7])), ExchangeAction::rx2(Pkt::app(port, &[7]))]
+        {
+            let r = net.exchange(&[1, 2, 3], 1, false, action).await;
+            r.expect_downlink_received();
+            let downlink = net.device().take_downlink().unwrap();
+            assert_eq!((downlink.fport, downlink.data.as_slice()), (port, [7].as_slice()));
+        }
+    }
+}
+
+/// A downlink to the device's own address on a port of the multicast range
+/// is not a multicast frame, also while the device is in a group.
+#[tokio::test]
+async fn test_unicast_on_multicast_data_port_with_a_group() {
+    let mut net = setup_multicast().await;
+    net.listen(vec![mc_group_setup_req()]).await;
+
+    let r = net.listen(vec![Pkt::app(MC_DATA_PORT, &[7])]).await;
+    r.expect_downlink_received();
+    let downlink = net.device().take_downlink().unwrap();
+    assert_eq!((downlink.fport, downlink.data.as_slice()), (MC_DATA_PORT, [7].as_slice()));
+
+    listen_for_mc_downlink(&mut net, vec![mc_downlink(MIN_MC_FCNT)], MIN_MC_FCNT).await;
 }

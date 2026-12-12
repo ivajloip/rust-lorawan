@@ -226,9 +226,14 @@ impl Session {
                     self.rx_app_cnt += 1;
                 }
             }
+            // A multicast frame is one to the address of a group of this device,
+            // on a port of the multicast range. Anything else on these ports
+            // takes the unicast path, so a device that is in no group (always
+            // the case for nb_device) is not affected by the multicast layer.
             #[cfg(feature = "multicast")]
             if let Some(port) = encrypted_data.f_port()
                 && multicast.is_in_range(port)
+                && multicast.matching_session(encrypted_data.fhdr().mc_addr()).is_some()
             {
                 return multicast.handle_rx(dl, bytes).into();
             }
@@ -346,8 +351,10 @@ impl Session {
                                 NoUpdate => return Response::NoUpdate,
                             }
                         }
+                        // Without the McKEKey there is no remote setup, and the
+                        // port is an application port like any other.
                         #[cfg(feature = "multicast")]
-                        if multicast.is_remote_setup_port(fport) {
+                        if multicast.is_remote_setup_port(fport) && multicast.mc_k_e_key.is_some() {
                             return multicast.handle_setup_message(data, scheduler).into();
                         }
 

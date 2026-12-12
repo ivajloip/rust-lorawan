@@ -878,8 +878,14 @@ impl From<Response> for nb_device::Response {
             Response::UplinkStaged => unimplemented!(),
             #[cfg(feature = "certification")]
             Response::DeviceHandler(_) => unimplemented!(),
+            // nb_device cannot set a McKEKey or a multicast session, so the MAC
+            // has no multicast frame to report to it. These arms must not
+            // panic all the same: what gets here is decided by frames off the
+            // air.
             #[cfg(feature = "multicast")]
-            Response::Multicast(_) => unimplemented!(),
+            Response::Multicast(multicast::Response::NoUpdate) => nb_device::Response::NoUpdate,
+            #[cfg(feature = "multicast")]
+            Response::Multicast(_) => nb_device::Response::RxComplete,
         }
     }
 }

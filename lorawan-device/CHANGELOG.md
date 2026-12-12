@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## Unreleased
 
+- Security: nb_device: with the `multicast` feature enabled, any data frame on
+  FPort 201..=205 heard in a receive window, also one from another network,
+  panicked the device, as did a downlink for the device on FPort 200. Reported
+  by Marco Heite (@marco8154)
+- multicast: a frame is handed to the multicast layer only when it is addressed
+  to one of the device's groups (FPort range) or when a McKEKey is set (remote
+  setup FPort). Frames for the device's own address on FPort 201..=205 are
+  regular downlinks again, and enabling the `multicast` feature changes nothing
+  for a device that does not set multicast up, nb_device included
 - Security: multicast: reject replayed multicast downlinks. A frame with FCnt 0
   was accepted at any time and moved the session counter back to 0, so recorded
   frames of a group could be played back. The device now accepts the first frame

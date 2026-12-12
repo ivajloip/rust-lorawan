@@ -404,17 +404,17 @@ where
         self.class_c = true;
     }
 
-    /// Sets the port range for frames sent to multicast groups. Warning: this exclusively handles
-    /// these frames in the multicast context and, therefore, unicast frames in this range will not
-    /// be handled. Defaults to `201..=205`.
+    /// Sets the port range for frames sent to multicast groups: a frame to the address of one of
+    /// the device's groups is accepted on these ports only. Frames to the device's own address
+    /// on these ports are regular downlinks. Defaults to `201..=205`.
     #[cfg(feature = "multicast")]
     pub fn set_multicast_port_range(&mut self, range: core::ops::RangeInclusive<u8>) {
         self.mac.multicast.set_range(range);
     }
 
     /// Sets the port for remote multicast setup messages used to derive multicast session keys.
-    /// Warning: this exclusively handles these frames in the multicast layer and other application
-    /// frames on this port will be ignored. Defaults to `200`.
+    /// Warning: once a McKEKey is set, the multicast layer handles all the frames on this port
+    /// and the application gets none of them. Defaults to `200`.
     #[cfg(feature = "multicast")]
     pub fn set_multicast_remote_setup_port(&mut self, port: u8) {
         self.mac.multicast.set_remote_setup_port(port);

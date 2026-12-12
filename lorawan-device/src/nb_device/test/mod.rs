@@ -501,3 +501,97 @@ fn test_send_at_terminal_counter_reports_session_expired() {
     let response = device.handle_event(Event::TimeoutFired).unwrap();
     assert!(matches!(response, Response::NoUpdate));
 }
+
+/// A data frame on FPort `PORT` from a network this device is not part of:
+/// neither the address nor the MIC are its own.
+fn foreign_frame<const PORT: u8>(
+    _uplink: Option<Uplink>,
+    _config: RfConfig,
+    buf: &mut [u8],
+) -> usize {
+    let frame = [0x60, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, PORT, 1, 2, 3, 4, 5, 6];
+    buf[..frame.len()].copy_from_slice(&frame);
+    frame.len()
+}
+
+/// An application downlink for this device on FPort `PORT`.
+fn unicast_frame<const PORT: u8>(
+    _uplink: Option<Uplink>,
+    _config: RfConfig,
+    buf: &mut [u8],
+) -> usize {
+    let frame = DataFrame {
+        frame_type: DataFrameType::UnconfirmedDown,
+        dev_addr: get_dev_addr(),
+        fcnt: 0,
+        payload: Payload::Data { f_port: NonZeroU8::new(PORT).unwrap(), data: &[3, 2, 1] },
+        ..Default::default()
+    };
+    frame.build_into(buf, &get_crypto(), Some(&get_crypto())).unwrap().len()
+}
+
+/// A joined device that has sent an uplink and opened RX1.
+fn device_in_rx1() -> Device<TestRadio, rand_core::OsRng, 255> {
+    let mut device = test_device();
+    device.join(get_abp_credentials()).unwrap();
+    let response = device.send(&[0; 1], 1, false).unwrap();
+    assert!(matches!(response, Response::TimeoutRequest(1000)));
+    let response = device.handle_event(Event::TimeoutFired).unwrap(); // begin Rx1
+    assert!(matches!(response, Response::TimeoutRequest(1100)));
+    device
+}
+
+/// A joined device that has sent an uplink, heard nothing in RX1 and opened RX2.
+fn device_in_rx2() -> Device<TestRadio, rand_core::OsRng, 255> {
+    let mut device = device_in_rx1();
+    let response = device.handle_event(Event::TimeoutFired).unwrap(); // end Rx1
+    assert!(matches!(response, Response::TimeoutRequest(2000)));
+    let response = device.handle_event(Event::TimeoutFired).unwrap(); // begin Rx2
+    assert!(matches!(response, Response::TimeoutRequest(2100)));
+    device
+}
+
+/// The radio receives the frame `handler` builds.
+fn receive(
+    device: &mut Device<TestRadio, rand_core::OsRng, 255>,
+    handler: RxTxHandler,
+) -> Response {
+    device.get_radio().set_rxtx_handler(handler);
+    device.handle_event(Event::RadioEvent(radio::Event::Phy(()))).unwrap()
+}
+
+/// The ports the `multicast` feature knows about: remote setup (200) and the
+/// default range of the group frames (201..=205). nb_device has no multicast
+/// support, so with or without the feature a frame from elsewhere on one of
+/// them is dropped like on any other port.
+#[test]
+fn test_foreign_frame_on_multicast_ports_is_dropped() {
+    let foreign_frames: [RxTxHandler; 4] =
+        [foreign_frame::<200>, foreign_frame::<201>, foreign_frame::<205>, foreign_frame::<1>];
+    for frame in foreign_frames {
+        let response = receive(&mut device_in_rx1(), frame);
+        assert!(matches!(response, Response::NoUpdate));
+        let response = receive(&mut device_in_rx2(), frame);
+        assert!(matches!(response, Response::NoUpdate));
+    }
+}
+
+/// With or without the `multicast` feature, a downlink for this device on one
+/// of the multicast ports is an application downlink like any other.
+#[test]
+fn test_unicast_downlink_on_multicast_ports_is_delivered() {
+    let unicast_frames: [(RxTxHandler, u8); 4] = [
+        (unicast_frame::<200>, 200),
+        (unicast_frame::<201>, 201),
+        (unicast_frame::<205>, 205),
+        (unicast_frame::<1>, 1),
+    ];
+    for (frame, port) in unicast_frames {
+        for mut device in [device_in_rx1(), device_in_rx2()] {
+            let response = receive(&mut device, frame);
+            assert!(matches!(response, Response::DownlinkReceived(0)));
+            let downlink = device.take_downlink().unwrap();
+            assert_eq!((downlink.fport, downlink.data.as_slice()), (port, [3, 2, 1].as_slice()));
+        }
+    }
+}
