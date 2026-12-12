@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## Unreleased
 
+- Security: multicast: reject replayed multicast downlinks. A frame with FCnt 0
+  was accepted at any time and moved the session counter back to 0, so recorded
+  frames of a group could be played back. The device now accepts the first frame
+  from minMcFCnt on (included), then only counters that advance, up to maxMcFCnt
+  (included), and rebuilds the 32-bit counter from the 16 bits on the wire.
+  Reported by Marco Heite (@marco8154)
+- multicast: the frame at maxMcFCnt is delivered to the application; it is
+  reported as `MulticastResponse::SessionExpired` and its payload is taken with
+  `take_downlink()`. It used to be dropped
+- Breaking (unreleased API): `multicast::Session::fcnt_down` is now
+  `next_fcnt_down`, the lowest counter the session still accepts. To continue a
+  session after a reset, build it with the last received FCnt plus one
 - Breaking: `RfConfig::bb` is now `RfConfig::modulation`, a `Modulation` that
   is LoRa, FSK or LR-FHSS. A `PhyRxTx` implementation gets the LoRa parameters
   with `rf.modulation.lora()`

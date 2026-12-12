@@ -10,19 +10,36 @@ pub struct Session {
     multicast_addr: McAddr,
     mc_net_s_key: McNetSKey,
     mc_app_s_key: McAppSKey,
-    pub fcnt_down: u32,
+    /// The lowest downlink frame counter (McFCnt) the session still accepts:
+    /// minMcFCnt when the session is created, then one past the last accepted
+    /// frame. `None` once the frame at maxMcFCnt has been accepted, which is
+    /// the last frame of the session.
+    pub next_fcnt_down: Option<u32>,
     max_fcnt_down: u32,
 }
 
 impl Session {
+    /// A session that accepts the downlink frame counters from `min_fcnt_down`
+    /// to `max_fcnt_down`, both included (minMcFCnt and maxMcFCnt of TS005).
+    ///
+    /// To continue a session after a reset, pass the counter of the last
+    /// accepted frame plus one as `min_fcnt_down`, so that this frame and the
+    /// ones before it cannot be replayed. A session whose last accepted frame
+    /// is at `max_fcnt_down` has expired and has nothing left to continue.
     pub fn new(
         multicast_addr: McAddr,
         mc_net_s_key: McNetSKey,
         mc_app_s_key: McAppSKey,
-        fcnt_down: u32,
+        min_fcnt_down: u32,
         max_fcnt_down: u32,
     ) -> Self {
-        Self { multicast_addr, mc_net_s_key, mc_app_s_key, fcnt_down, max_fcnt_down }
+        Self {
+            multicast_addr,
+            mc_net_s_key,
+            mc_app_s_key,
+            next_fcnt_down: Some(min_fcnt_down),
+            max_fcnt_down,
+        }
     }
     pub fn multicast_addr(&self) -> McAddr {
         self.multicast_addr
@@ -99,7 +116,7 @@ impl McGroupSetupReqPayload<'_> {
                 multicast_addr: self.mc_addr(),
                 mc_net_s_key,
                 mc_app_s_key,
-                fcnt_down: self.min_mc_fcount(),
+                next_fcnt_down: Some(self.min_mc_fcount()),
                 max_fcnt_down: self.max_mc_fcount(),
             },
         )

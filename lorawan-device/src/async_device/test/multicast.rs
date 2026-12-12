@@ -1,10 +1,13 @@
 use super::*;
-use crate::async_device::McAddr;
-use lorawan::default_crypto::DefaultNetworkCrypto;
-use lorawan::keys::{McKEKey, McKey};
+use crate::async_device::{McAddr, McGroup};
+use core::num::NonZeroU8;
+use lorawan::creator::{DataFrame, Payload};
+use lorawan::default_crypto::{DefaultCrypto, DefaultNetworkCrypto};
+use lorawan::keys::{McAppSKey, McKEKey, McKey, McNetSKey};
+use lorawan::multicast::Session;
 use lorawan::multicast::parse_uplink_multicast_commands;
 use lorawan::multicast::{McGroupDeleteReqCreator, McGroupSetupReqCreator, UplinkRemoteSetup};
-use lorawan::parser::FrmPayload;
+use lorawan::parser::{DataFrameType, DevAddr, FrmPayload};
 use net::{ExchangeAction, Net, Pkt};
 
 /// Remote multicast setup port
@@ -25,16 +28,82 @@ async fn setup_multicast() -> Net {
     net
 }
 
+/// A port of the default multicast range.
+const MC_DATA_PORT: u8 = 201;
+
+const MIN_MC_FCNT: u32 = 0x12345678;
+const MAX_MC_FCNT: u32 = 0x87654321;
+
+fn mc_key() -> McKey {
+    McKey::from([0x44; 16])
+}
+
 /// McGroupSetupReq for group 1 with a known McKey and FCnt range.
 fn mc_group_setup_req() -> Pkt {
-    let mc_key = McKey::from([0x44; 16]);
+    mc_group_setup_req_with(MIN_MC_FCNT, MAX_MC_FCNT)
+}
+
+fn mc_group_setup_req_with(min_fcnt: u32, max_fcnt: u32) -> Pkt {
     let mut req = McGroupSetupReqCreator::new();
     req.mc_group_id_header(0x01);
     req.mc_addr(&mc_addr());
-    req.mc_key(&DefaultNetworkCrypto::new(mcke_key().inner()), &mc_key);
-    req.min_mc_fcount(0x12345678);
-    req.max_mc_fcount(0x87654321);
+    req.mc_key(&DefaultNetworkCrypto::new(mcke_key().inner()), &mc_key());
+    req.min_mc_fcount(min_fcnt);
+    req.max_mc_fcount(max_fcnt);
     Pkt::app(MC_PORT, req.build())
+}
+
+/// The session keys of the group `mc_group_setup_req` sets up.
+fn mc_session_keys() -> (McNetSKey, McAppSKey) {
+    let crypto = DefaultCrypto::new(mc_key().inner());
+    (
+        McKey::derive_mc_net_s_key(&crypto, &mc_addr()),
+        McKey::derive_mc_app_s_key(&crypto, &mc_addr()),
+    )
+}
+
+/// A downlink of the multicast server to the group. It carries the group's
+/// own counter, not the one the network keeps for the device.
+fn mc_downlink(fcnt: u32) -> Pkt {
+    Pkt::custom(move |buf, _| {
+        let (net_s_key, app_s_key) = mc_session_keys();
+        let frame = DataFrame {
+            frame_type: DataFrameType::UnconfirmedDown,
+            dev_addr: DevAddr::from_wire_bytes(*mc_addr().as_wire_bytes()),
+            fcnt,
+            payload: Payload::Data { f_port: NonZeroU8::new(MC_DATA_PORT).unwrap(), data: b"OPEN" },
+            ..Default::default()
+        };
+        frame
+            .build_into(
+                buf,
+                &DefaultCrypto::new(net_s_key.inner()),
+                Some(&DefaultCrypto::new(app_s_key.inner())),
+            )
+            .unwrap()
+            .len()
+    })
+}
+
+/// Listen until the multicast downlink with this counter, the last of
+/// `frames`, is reported and its payload handed over. The frames before it
+/// must be dropped: the listen panics if it ends on one of them.
+async fn listen_for_mc_downlink(net: &mut Net, frames: std::vec::Vec<Pkt>, expected: u32) {
+    let r = net.listen(frames).await;
+    let Ok(ListenResponse::Multicast(MulticastResponse::DownlinkReceived { group_id, fcnt })) =
+        r.response()
+    else {
+        panic!("expected a multicast downlink, got {:?}", r.response());
+    };
+    assert_eq!((*group_id, *fcnt), (1, expected));
+    assert_mc_payload(net);
+}
+
+/// Check the device holds exactly the payload of one `mc_downlink`.
+fn assert_mc_payload(net: &mut Net) {
+    let downlink = net.device().take_downlink().expect("the multicast payload");
+    assert_eq!((downlink.fport, downlink.data.as_slice()), (MC_DATA_PORT, b"OPEN".as_slice()));
+    assert!(net.device().take_downlink().is_none());
 }
 
 fn mc_group_delete_req(group_id: u8) -> Pkt {
@@ -102,7 +171,7 @@ async fn test_multicast_remote_setup() {
     let (fetched_group_id, stored_session) =
         net.device().mac.multicast.matching_session(mc_addr()).unwrap();
     assert_eq!(stored_session.multicast_addr(), mc_addr());
-    assert_eq!(stored_session.fcnt_down, 0x12345678);
+    assert_eq!(stored_session.next_fcnt_down, Some(0x12345678));
     assert_eq!(stored_session.max_fcnt_down(), 0x87654321);
     assert_eq!(fetched_group_id, 1);
 }
@@ -233,4 +302,100 @@ async fn test_multicast_silent_answers_sent_right_away_in_listen() {
             assert!(matches!(msg, UplinkRemoteSetup::PackageVersionAns(_)));
         });
     }
+}
+
+/// A group set up over the air accepts each frame once, from minMcFCnt on.
+#[tokio::test]
+async fn test_multicast_downlink_is_accepted_once() {
+    let mut net = setup_multicast().await;
+    net.listen(vec![mc_group_setup_req()]).await;
+
+    listen_for_mc_downlink(
+        &mut net,
+        vec![mc_downlink(MIN_MC_FCNT - 1), mc_downlink(MIN_MC_FCNT)],
+        MIN_MC_FCNT,
+    )
+    .await;
+    // Neither the frame just received nor an older one is taken again.
+    listen_for_mc_downlink(
+        &mut net,
+        vec![mc_downlink(MIN_MC_FCNT), mc_downlink(MIN_MC_FCNT - 1), mc_downlink(MIN_MC_FCNT + 1)],
+        MIN_MC_FCNT + 1,
+    )
+    .await;
+}
+
+/// The frame at maxMcFCnt is delivered and reported as the end of the session.
+#[tokio::test]
+async fn test_multicast_last_frame_is_delivered_with_session_expired() {
+    let mut net = setup_multicast().await;
+    net.listen(vec![mc_group_setup_req_with(5, 6)]).await;
+
+    let r = net.listen(vec![mc_downlink(7), mc_downlink(6)]).await;
+    assert!(
+        matches!(
+            r.response(),
+            Ok(ListenResponse::Multicast(MulticastResponse::SessionExpired { group_id: 1 }))
+        ),
+        "got {:?}",
+        r.response()
+    );
+    assert_mc_payload(&mut net);
+
+    // The expired session takes nothing more, unicast traffic carries on.
+    let r = net.listen(vec![mc_downlink(6), mc_downlink(5), Pkt::app(1, &[9])]).await;
+    r.expect_downlink_received();
+}
+
+/// A McGroupSetupReq for a group that exists replaces its session: the
+/// counter starts from the new minMcFCnt.
+#[tokio::test]
+async fn test_multicast_setup_replaces_the_session() {
+    let mut net = setup_multicast().await;
+    net.listen(vec![mc_group_setup_req()]).await;
+    listen_for_mc_downlink(&mut net, vec![mc_downlink(MIN_MC_FCNT)], MIN_MC_FCNT).await;
+
+    net.listen(vec![mc_group_setup_req_with(MIN_MC_FCNT + 10, MAX_MC_FCNT)]).await;
+    listen_for_mc_downlink(
+        &mut net,
+        vec![
+            mc_downlink(MIN_MC_FCNT + 1),
+            mc_downlink(MIN_MC_FCNT + 9),
+            mc_downlink(MIN_MC_FCNT + 10),
+        ],
+        MIN_MC_FCNT + 10,
+    )
+    .await;
+}
+
+/// The frames of a deleted group are dropped.
+#[tokio::test]
+async fn test_multicast_deleted_group_drops_its_frames() {
+    let mut net = setup_multicast().await;
+    net.listen(vec![mc_group_setup_req()]).await;
+    listen_for_mc_downlink(&mut net, vec![mc_downlink(MIN_MC_FCNT)], MIN_MC_FCNT).await;
+
+    let r = net
+        .listen(vec![mc_group_delete_req(0x01), mc_downlink(MIN_MC_FCNT + 1), Pkt::app(1, &[9])])
+        .await;
+    r.expect_downlink_received();
+}
+
+/// The application continues a session after a reset from one past the last
+/// counter it was given: what was received before the reset stays rejected.
+#[tokio::test]
+async fn test_multicast_session_restored_by_the_application() {
+    let last_received = MIN_MC_FCNT + 3;
+    let mut net = setup_multicast().await;
+    let (net_s_key, app_s_key) = mc_session_keys();
+    net.device().set_multicast_session(
+        McGroup::_1,
+        Session::new(mc_addr(), net_s_key, app_s_key, last_received + 1, MAX_MC_FCNT),
+    );
+    listen_for_mc_downlink(
+        &mut net,
+        vec![mc_downlink(MIN_MC_FCNT), mc_downlink(last_received), mc_downlink(last_received + 1)],
+        last_received + 1,
+    )
+    .await;
 }

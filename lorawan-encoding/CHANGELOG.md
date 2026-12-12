@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## Unreleased
 
+- multicast: `Session::fcnt_down` is now `Session::next_fcnt_down`, an
+  `Option<u32>` holding the lowest downlink counter the session still accepts
+  (`None` once the frame at maxMcFCnt was accepted). `Session::new` still takes
+  minMcFCnt and maxMcFCnt
 - Fix `DeviceTimeAns` seconds decoding: the four-byte GPS-epoch seconds field is
   little-endian; add `fraction()` for the sub-second byte.
 - certification: add `SwitchClassReq` (CID 0x03)

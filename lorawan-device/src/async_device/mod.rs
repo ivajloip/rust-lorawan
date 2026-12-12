@@ -145,9 +145,19 @@ pub enum ListenResponse {
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 pub enum MulticastResponse {
-    NewSession { group_id: u8 },
-    SessionExpired { group_id: u8 },
-    DownlinkReceived { group_id: u8, fcnt: FcntDown },
+    NewSession {
+        group_id: u8,
+    },
+    /// The last frame of the session (the one at maxMcFCnt) was received. Like
+    /// for `DownlinkReceived`, its payload is taken with `take_downlink()`.
+    /// The session accepts no further frame.
+    SessionExpired {
+        group_id: u8,
+    },
+    DownlinkReceived {
+        group_id: u8,
+        fcnt: FcntDown,
+    },
 }
 
 impl<R> From<mac::Error> for Error<R> {
@@ -438,7 +448,15 @@ where
         self.set_multicast_ke_key(mc_root_key);
     }
 
-    /// Sets a multicast session for this device for a specific group.
+    /// Sets a multicast session for this device for a specific group, replacing
+    /// the session of this group if there is one.
+    ///
+    /// Multicast sessions are not persisted. To continue a session after a
+    /// reset, the application keeps the `fcnt` of the last
+    /// [`MulticastResponse::DownlinkReceived`] and builds the session with
+    /// that counter plus one as its minimum, see [`multicast::Session::new`].
+    /// Starting again from the original minimum lets every frame received so
+    /// far be replayed.
     #[cfg(feature = "multicast")]
     pub fn set_multicast_session(&mut self, group: McGroup, session: multicast::Session) {
         let index = match group {

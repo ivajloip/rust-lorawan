@@ -935,7 +935,7 @@ mod multicast {
         let (group_id, session) = req.derive_session(&DefaultCrypto::new(mcke_key.inner()));
         assert_eq!(group_id, 1);
         assert_eq!(session.multicast_addr(), mc_addr);
-        assert_eq!(session.fcnt_down, 7);
+        assert_eq!(session.next_fcnt_down, Some(7));
         assert_eq!(session.max_fcnt_down(), 1000);
         // Keys must match direct derivation from McKey.
         let mc_key_crypto = DefaultCrypto::new(mc_key.inner());
